@@ -46,7 +46,7 @@ class PvcPolicy:
     """Declared backup handling policy for a single PVC mount."""
 
     name: str
-    strategy: str  # sync | app_export_tar | app_export_zip | app_export_dir_sqlite | app_export_or_pending
+    strategy: str  # sync | app_export_tar | app_export_zip | app_export_dir_sqlite | app_export_sqlite
     export_glob: str | None = None
     db_member: str | None = None
     wal_member: str | None = None
@@ -54,7 +54,6 @@ class PvcPolicy:
     exclude_patterns: tuple[str, ...] = ()
     expected_live_dbs: tuple[str, ...] = ()
     note: str = ""
-    strict_optional: bool = False
 
 
 PVC_POLICIES: dict[str, PvcPolicy] = {
@@ -75,12 +74,11 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     ),
     "frigate-config": PvcPolicy(
         name="frigate-config",
-        strategy="app_export_or_pending",
+        strategy="app_export_sqlite",
         export_glob="backups/frigate-*.db",
         max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("frigate.db", "backup.db"),
-        strict_optional=True,
         note=(
             "Frigate 0.18.2 runs SqliteVecQueueDatabase (WAL + vec0) on nova NFSv4.2 without a "
             "built-in backup API. Raw copy and readOnly/cross-node/immutable=1 reads are unsafe; "
@@ -89,15 +87,15 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     ),
     "grafana": PvcPolicy(
         name="grafana",
-        strategy="app_export_or_pending",
+        strategy="app_export_sqlite",
         export_glob="backups/grafana-*.db",
         max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("grafana.db",),
-        strict_optional=True,
         note=(
-            "Grafana uses SQLite rollback-journal grafana.db on nova NFSv4.2; raw copy can tear "
-            "mid-transaction. Requires Grafana API export or nova-pinned RW .backup exporter."
+            "Grafana uses SQLite rollback-journal grafana.db on NFSv4.2 without node pinning or "
+            "a full-DB HTTP backup API; raw copy can tear mid-transaction. Requires safe "
+            "app-supported snapshot export to backups/grafana-*.db."
         ),
     ),
     "home-assistant-config": PvcPolicy(
@@ -119,11 +117,11 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         name="jellyfin-config",
         strategy="app_export_dir_sqlite",
         export_glob="backups/*/jellyfin.db",
-        max_age_hours=800.0,
+        max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS + ("backups/*",),
         expected_live_dbs=("data/jellyfin.db", "data/library.db.old"),
         note=(
-            "Uses media/jellyfin-backup CronJob (.backup on nova) snapshots under backups/YYYY-MM-DD/; "
+            "Uses daily media/jellyfin-backup CronJob (.backup on nova) snapshots under backups/<date>/; "
             "excludes live data/*.db* from raw sync."
         ),
     ),
@@ -157,15 +155,14 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     ),
     "sabnzbd-config": PvcPolicy(
         name="sabnzbd-config",
-        strategy="app_export_or_pending",
+        strategy="app_export_sqlite",
         export_glob="admin/backups/history1-*.db",
-        max_age_hours=192.0,
+        max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("admin/history1.db",),
-        strict_optional=True,
         note=(
-            "SABnzbd uses SQLite rollback-journal admin/history1.db on ziti NFSv4.2. Requires "
-            "ziti-pinned RW .backup exporter or API export."
+            "SABnzbd uses SQLite rollback-journal admin/history1.db on NFSv4.2 without node pinning "
+            "or a DB backup API. Requires safe app-supported snapshot export to admin/backups/history1-*.db."
         ),
     ),
     "satisfactory-backups": PvcPolicy(
@@ -203,16 +200,19 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     ),
     "syncthing-config": PvcPolicy(
         name="syncthing-config",
-        strategy="app_export_or_pending",
-        export_glob="backups/main-*.db",
-        max_age_hours=192.0,
-        exclude_patterns=SQLITE_RAW_PATTERNS + ("config/index-v2/.tmp/*",),
+        strategy="sync",
+        exclude_patterns=(
+            "config/index-v2/*.db",
+            "config/index-v2/*.db-wal",
+            "config/index-v2/*.db-shm",
+            "config/index-v2/*.db-journal",
+            "config/index-v2/.tmp/*",
+        ),
         expected_live_dbs=(
             "config/index-v2/main.db",
             "config/index-v2/folder.0001-dghhk3nk.db",
             "config/index-v2/folder.0002-mrkckn99.db",
         ),
-        strict_optional=True,
         note=(
             "Syncthing config.xml and device keys are synced directly; index-v2/*.db are rebuildable "
             "WAL index caches excluded from raw copy."
@@ -239,15 +239,33 @@ def sha256_file(path: Path) -> tuple[str, int]:
 
 
 def _ensure_within_dir(base_dir: Path, member_name: str) -> Path:
-    """Reject archive path traversal and return safe destination path."""
-    cleaned = member_name.lstrip("/")
-    if not cleaned or cleaned.startswith("..") or "/../" in f"/{cleaned}/":
-        raise ValueError(f"Unsafe archive member path: {member_name!r}")
-    target = (base_dir / cleaned).resolve()
+    """Reject archive/manifest path traversal and return safe destination path."""
+    if not member_name or "\x00" in member_name or "\\" in member_name or member_name.startswith("/"):
+        raise ValueError(f"Unsafe path: {member_name!r}")
+    parts = Path(member_name).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe path traversal segment: {member_name!r}")
+    target = (base_dir / member_name).resolve()
     base_resolved = base_dir.resolve()
     if target != base_resolved and base_resolved not in target.parents:
-        raise ValueError(f"Archive member escapes scratch root: {member_name!r}")
+        raise ValueError(f"Path escapes base root: {member_name!r}")
     return target
+
+
+def _is_safe_regular_file(root: Path, path: Path) -> bool:
+    """Return True only if path is a regular file inside root with no symlink components."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    if cur.is_symlink():
+        return False
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return path.is_file() and path.resolve().is_relative_to(root.resolve())
 
 
 def verify_sqlite_offline(db_path: Path) -> dict[str, object]:
@@ -304,9 +322,12 @@ def verify_sqlite_offline(db_path: Path) -> dict[str, object]:
 def _find_unexpected_sqlite_files(root: Path, exclude_patterns: tuple[str, ...]) -> list[str]:
     """Scan a PVC tree for any SQLite/WAL/SHM files not matched by exclude_patterns."""
     found: list[str] = []
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root)
         for fname in filenames:
+            full = Path(dirpath) / fname
+            if full.is_symlink():
+                continue
             rel_path = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
             if any(fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(fname, pat) for pat in exclude_patterns):
                 continue
@@ -317,7 +338,11 @@ def _find_unexpected_sqlite_files(root: Path, exclude_patterns: tuple[str, ...])
 
 def _select_newest(root: Path, pattern: str) -> Path | None:
     """Return newest non-empty regular file matching relative glob pattern."""
-    candidates = [p for p in root.glob(pattern) if p.is_file() and p.stat().st_size > 0]
+    candidates = [
+        p
+        for p in root.glob(pattern)
+        if _is_safe_regular_file(root, p) and p.stat().st_size > 0
+    ]
     if not candidates:
         return None
     return max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
@@ -425,10 +450,13 @@ def stage_backups(
     snapshots_dir = staging_dir / "snapshots"
     snapshots_dir.mkdir(parents=True, exist_ok=True)
 
-    discovered = sorted(p.name for p in pvcs_root.iterdir() if p.is_dir())
+    discovered = sorted(p.name for p in pvcs_root.iterdir() if p.is_dir() and not p.is_symlink())
     errors: list[str] = []
     unexported_stores: list[dict[str, object]] = []
     pvc_records: dict[str, dict[str, object]] = {}
+
+    if not discovered:
+        errors.append(f"No PVC directories discovered under {pvcs_root}")
 
     for name in discovered:
         pvc_dir = pvcs_root / name
@@ -436,8 +464,16 @@ def stage_backups(
         if policy is None:
             unexpected = _find_unexpected_sqlite_files(pvc_dir, ())
             if unexpected:
-                errors.append(f"{name}: unmapped PVC contains SQLite files {unexpected}")
-                pvc_records[name] = {"status": "failed", "reason": "unmapped_sqlite", "files": unexpected}
+                msg = f"{name}: unmapped PVC contains SQLite files {unexpected}"
+                errors.append(msg)
+                pvc_records[name] = {
+                    "status": "failed",
+                    "failure_reason": "unmapped_sqlite",
+                    "error": msg,
+                    "files": unexpected,
+                    "exclude_patterns": list(SQLITE_RAW_PATTERNS),
+                    "sync_non_db": False,
+                }
             else:
                 pvc_records[name] = {
                     "status": "ok",
@@ -460,7 +496,9 @@ def stage_backups(
                 msg = f"{name}: unexpected SQLite files found in sync PVC: {unexpected}"
                 errors.append(msg)
                 record["status"] = "failed"
+                record["failure_reason"] = "unexpected_sqlite"
                 record["error"] = msg
+                record["sync_non_db"] = False
             else:
                 record["status"] = "ok"
             pvc_records[name] = record
@@ -469,18 +507,23 @@ def stage_backups(
         assert policy.export_glob is not None
         candidate = _select_newest(pvc_dir, policy.export_glob)
         if candidate is None:
-            if policy.strategy == "app_export_or_pending" and not strict_all_sqlite:
-                present_live = [
-                    rel for rel in policy.expected_live_dbs if (pvc_dir / rel).exists()
-                ]
-                record["status"] = "app_integration_required"
+            present_live = [
+                rel for rel in policy.expected_live_dbs if (pvc_dir / rel).exists()
+            ]
+            if policy.strategy == "app_export_sqlite":
+                msg = (
+                    f"{name}: missing required app-exported snapshot matching {policy.export_glob} "
+                    "(app exporter integration required)"
+                )
+                record["failure_reason"] = "missing_exporter"
                 record["unexported_live_dbs"] = present_live
                 unexported_stores.append({"pvc": name, "dbs": present_live, "note": policy.note})
             else:
                 msg = f"{name}: no completed snapshot matching {policy.export_glob}"
-                errors.append(msg)
-                record["status"] = "failed"
-                record["error"] = msg
+                record["failure_reason"] = "missing_snapshot"
+            errors.append(msg)
+            record["status"] = "failed"
+            record["error"] = msg
             pvc_records[name] = record
             continue
 
@@ -496,7 +539,7 @@ def stage_backups(
                 elif policy.strategy == "app_export_zip":
                     db_info = _verify_zip_snapshot(candidate, policy.db_member, scratch)
                     staged = _stage_artifact(candidate, snapshots_dir / name)
-                elif policy.strategy in ("app_export_dir_sqlite", "app_export_or_pending"):
+                elif policy.strategy in ("app_export_dir_sqlite", "app_export_sqlite"):
                     offline_copy = scratch / candidate.name
                     shutil.copy2(candidate, offline_copy)
                     db_info = verify_sqlite_offline(offline_copy)
@@ -505,7 +548,7 @@ def stage_backups(
                     # Stage companion config snapshot files from the same snapshot directory if present
                     companion_files: list[dict[str, object]] = []
                     for extra in sorted(candidate.parent.rglob("*")):
-                        if extra.is_file() and extra != candidate:
+                        if extra != candidate and _is_safe_regular_file(pvc_dir, extra):
                             extra_rel = extra.relative_to(pvc_dir).as_posix()
                             companion_files.append(
                                 _stage_artifact(extra, snapshots_dir / name, rel_name=extra_rel)
@@ -524,18 +567,34 @@ def stage_backups(
             msg = f"{name}: offline snapshot verification failed for {candidate.name}: {exc}"
             errors.append(msg)
             record["status"] = "failed"
+            record["failure_reason"] = "verification_failed"
             record["error"] = msg
 
         pvc_records[name] = record
 
-    status = "failed" if errors else ("degraded_unexported_sqlite" if unexported_stores else "succeeded")
+    ok_count = sum(1 for rec in pvc_records.values() if rec.get("status") == "ok")
+    if not errors:
+        staging_status = "succeeded"
+        initial_status = "staged"
+    elif ok_count > 0:
+        staging_status = "partial_failure"
+        initial_status = "staged_partial_failure"
+    else:
+        staging_status = "failed"
+        initial_status = "staged_failed"
+
     dt_utc = datetime.fromtimestamp(now_val, tz=timezone.utc)
     manifest = {
         "schema_version": 1,
         "run_id": run_id,
         "run_date_utc": dt_utc.strftime("%Y-%m-%d"),
         "generated_at_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "status": status,
+        "complete": False,
+        "status": initial_status,
+        "staging_status": staging_status,
+        "upload_status": "pending",
+        "upload_errors": 0,
+        "upload_failed_pvcs": [],
         "errors": errors,
         "unexported_sqlite_stores": unexported_stores,
         "pvcs": pvc_records,
@@ -543,19 +602,24 @@ def stage_backups(
     manifest_path = staging_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (staging_dir / "run.env").write_text(
-        f"RUN_DATE={manifest['run_date_utc']}\nRUN_ID={run_id}\n",
+        f"RUN_DATE={manifest['run_date_utc']}\n"
+        f"RUN_ID={run_id}\n"
+        f"STAGE_ERRORS={len(errors)}\n"
+        f"STAGING_STATUS={staging_status}\n",
         encoding="utf-8",
     )
 
-    # Emit exact exclude file per PVC so the aws-cli upload container uses one deterministic source of truth.
+    # Emit exact per-PVC sync allowlist and exclude files so run_backup.sh isolates failures per PVC.
+    sync_pvcs = sorted(name for name, rec in pvc_records.items() if rec.get("sync_non_db") is True)
+    (staging_dir / "sync-pvcs.txt").write_text(
+        "\n".join(sync_pvcs) + ("\n" if sync_pvcs else ""),
+        encoding="utf-8",
+    )
     excludes_dir = staging_dir / "excludes"
     excludes_dir.mkdir(parents=True, exist_ok=True)
     for name, rec in pvc_records.items():
         lines = list(rec.get("exclude_patterns", []))
         (excludes_dir / f"{name}.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-    if errors:
-        (staging_dir / ".stage-failed").write_text("\n".join(errors) + "\n", encoding="utf-8")
 
     return manifest
 
@@ -587,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
     for err in manifest["errors"]:
         print(f"ERROR: {err}", file=sys.stderr)
     for item in manifest["unexported_sqlite_stores"]:
-        print(f"WARN: app_integration_required for {item['pvc']}: {item['dbs']}")
+        print(f"ERROR: missing_exporter for {item['pvc']}: {item['dbs']}", file=sys.stderr)
     if args.fail_on_error and manifest["errors"]:
         return 1
     return 0

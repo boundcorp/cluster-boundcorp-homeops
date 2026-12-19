@@ -21,7 +21,7 @@ spec:
             description: "Pod backups/{{ $labels.pod }} entered Failed phase. Inspect pod logs and S3 run manifest even when a subsequent backoffLimit retry completed."
         - alert: PvcBackupJobFailed
           expr: |
-            kube_job_failed{namespace="backups", job_name=~"pvc-backup-.*"} > 0
+            kube_job_failed{namespace="backups", job_name=~"pvc-backup-.*", condition="true"} > 0
           for: 5m
           labels:
             severity: critical
@@ -30,7 +30,14 @@ spec:
             description: "CronJob backups/pvc-backup job {{ $labels.job_name }} failed after retries."
         - alert: PvcBackupStale
           expr: |
-            (time() - kube_cronjob_status_last_successful_time{namespace="backups", cronjob="pvc-backup"}) > 36 * 3600
+            (
+              (time() - kube_cronjob_status_last_successful_time{namespace="backups", cronjob="pvc-backup"}) > 36 * 3600
+            )
+            or
+            (
+              kube_cronjob_info{namespace="backups", cronjob="pvc-backup"}
+              unless on(namespace, cronjob) kube_cronjob_status_last_successful_time{namespace="backups", cronjob="pvc-backup"}
+            )
           for: 15m
           labels:
             severity: critical

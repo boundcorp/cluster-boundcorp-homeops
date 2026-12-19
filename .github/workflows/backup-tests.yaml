@@ -3,14 +3,14 @@ on:
   pull_request:
     paths:
       - 'kubernetes/apps/backups/**'
-      - 'kubernetes/apps/media/jellyfin/app/jellyfin-backup.yaml'
+      - 'kubernetes/apps/media/jellyfin/app/**'
       - 'tests/test_pvc_backup.py'
       - '.github/workflows/backup-tests.yaml'
   push:
     branches: [main]
     paths:
       - 'kubernetes/apps/backups/**'
-      - 'kubernetes/apps/media/jellyfin/app/jellyfin-backup.yaml'
+      - 'kubernetes/apps/media/jellyfin/app/**'
       - 'tests/test_pvc_backup.py'
       - '.github/workflows/backup-tests.yaml'
 jobs:

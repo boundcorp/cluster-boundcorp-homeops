@@ -1,7 +1,8 @@
 ---
 # Manual one-shot isolated restore verification template (NOT included in kustomization.yaml).
-# Review deployment plan before running; replace SET_PREFIX and PVC_NAME explicitly.
+# Review deployment plan before running; replace SET_PREFIX, SNAPSHOT_RELPATH, and PVC_NAME explicitly.
 # Scratch files in the isolated pod are never connected to production apps or live PVCs.
+# ttlSecondsAfterFinished is intentionally omitted so restored scratch artifacts are retained without autodeletion.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -10,7 +11,6 @@ metadata:
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 600
-  ttlSecondsAfterFinished: 86400
   template:
     spec:
       restartPolicy: Never
@@ -33,6 +33,17 @@ spec:
             - /bin/bash
             - -ec
             - |
+              case "$SNAPSHOT_RELPATH" in
+                /*|*..*|*\\*|""|*[!A-Za-z0-9_./-]*)
+                  echo "ERROR: Unsafe SNAPSHOT_RELPATH: $SNAPSHOT_RELPATH" >&2
+                  exit 2
+                  ;;
+                snapshots/*/*) ;;
+                *)
+                  echo "ERROR: SNAPSHOT_RELPATH must reside under snapshots/<pvc>/: $SNAPSHOT_RELPATH" >&2
+                  exit 2
+                  ;;
+              esac
               mkdir -p /scratch/set/downloaded
               chmod 0700 /scratch /scratch/set /scratch/set/downloaded
               aws s3 cp "$SET_PREFIX/manifest.json" /scratch/set/manifest.json --only-show-errors

@@ -1,78 +1,82 @@
 # HomeOps Consistent PVC & SQLite Backup Plan
 
 > [!IMPORTANT]
-> This plan accompanies the PR on branch `leewardbound/sqlite-protection-1219`. Do **not** merge, reconcile, deploy, execute backups, or run the isolated restore check until the coordinator / Lee reviews and approves rollout.
+> This plan accompanies PR #15 on branch `leewardbound/sqlite-protection-1219`. Do **not** merge, reconcile, deploy, execute backups, or run the isolated restore check until the coordinator / Lee reviews and approves rollout.
 >
 > PR #14 (`docs/sre-audit/journals/2026-12-18.md`) is kept strictly separate and untouched; historical SRE journal evidence remains immutable. Record a post-rollout verification entry only after rollout and the single isolated restore check complete.
 
 ## 1. Root Cause & SQLite/NFSv4.2 Semantics
 
-Live cluster evidence (`backups/pvc-backup-29958240-jlnnd` on 2026-12-17 and both attempts of `backups/pvc-backup-29961120` on 2026-12-19) failed with S3 `BadDigest` on live SQLite WAL files (`frigate.db-wal`, `home-assistant_v2.db-wal`). Even when `backoffLimit: 1` allowed a retry to pass on Dec 17, two structural defects remained:
+Live cluster evidence (`backups/pvc-backup-29958240-jlnnd` on 2026-12-17 and both attempts of `backups/pvc-backup-29961120` on 2026-12-19) failed with S3 `BadDigest` on live SQLite WAL files (`frigate.db-wal`, `home-assistant_v2.db-wal`). Even when `backoffLimit: 1` allowed a retry to pass on Dec 17, structural defects remained:
 
-1. **Cross-host `readOnly` WAL inconsistency:** All HomeOps PVCs are NFSv4.2 (`vers=4.2,soft,timeo=30,retrans=3,local_lock=none`) mounted `readOnly: true` in `backups/pvc-backup` (scheduled on `vega`), while writers run across `vega`, `nova`, and `ziti`. SQLite WAL mode uses host-local `mmap()` shared memory (`-shm`), which is not coherent across OS kernels and requires read-write `-shm` access to register read marks. Opening a live WAL database with `?immutable=1` ignores `-wal` and `-shm`, producing stale or torn snapshots.
-2. **Destructive sync & masked retries:** `aws s3 sync --delete` wrote to mutable prefixes (`s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/<pvc>/`) without verified S3 bucket versioning/retention, and `KubeJobFailed` (`kube_job_failed > 0`) stayed `0` whenever a `backoffLimit: 1` retry succeeded.
+1. **Cross-host `readOnly` WAL & NFSv4.2 locking:** All HomeOps PVCs use `StorageClass/nfs-titan-nvme` (`10.20.30.99:/volume1/k8s`, `mountOptions: [soft, timeo=30, retrans=3]`, defaulting to NFSv4.2 `local_lock=none`) mounted `readOnly: true` in `backups/pvc-backup` (scheduled on `vega`), while writers run across `vega`, `nova`, and `ziti`. SQLite WAL mode uses host-local `mmap()` shared memory (`-shm`), which is not coherent across OS kernels and requires read-write `-shm` access to register read marks. Opening a live WAL database with `?immutable=1` ignores `-wal` and `-shm`, producing stale or torn snapshots.
+2. **Dangling symlinks & masked retries:** `aws s3 sync` without `--no-follow-symlinks` exits `2` on dangling symlinks, and `KubeJobFailed` (`kube_job_failed{condition="true"} > 0`) stayed `0` whenever a `backoffLimit: 1` retry succeeded.
+3. **Failure visibility & partial protection:** Missing app exporters (`frigate`, `grafana`, `sabnzbd`) must fail explicitly (`status="partial"` / non-zero exit + Prometheus alerts) rather than silently exiting `0`, while healthy PVCs and verified snapshots still upload so one bad PVC does not drop protection for the other 18 mounts.
 
 ## 2. Complete PVC & SQLite Store Inventory (`19` mounts / `18` PVCs)
 
 | Mount in `pvc-backup` | PVC (`ns/name`) | Writer Node | Observed DB / Mode | Backup Handling in `pvc_backup.py` |
 | --- | --- | --- | --- | --- |
-| `home-assistant-config` | `home/home-assistant-config-v1` | `vega` | `home-assistant_v2.db` (`WAL`, 337 MB + `-wal`/`-shm` + 3 `.corrupt.*`) | **App-supported daily export:** stages & offline-verifies newest `/config/backups/Custom_backup_*.tar` (created by HA `recorder/backup.py` `lock_database()`, verified `wal == 0` + `PRAGMA integrity_check`); excludes live/corrupt DB files from raw sync. |
-| `radarr-config` | `media/radarr-config` | `ziti` | `radarr.db` + `logs.db` (`WAL`) | **App-supported weekly export:** stages & offline-verifies newest `/config/Backups/scheduled/radarr_backup_*.zip` (`testzip()` + `PRAGMA integrity_check`); excludes live `.db*` from raw sync. |
+| `home-assistant-config` | `home/home-assistant-config-v1` | `vega` | `home-assistant_v2.db` (`WAL`, 337 MB + `-wal`/`-shm` + 3 `.corrupt.*`) | **App-supported daily export:** stages & offline-verifies newest `backups/Custom_backup_*.tar` (created by HA `recorder/backup.py` `lock_database()`, verified `wal == 0` + `PRAGMA integrity_check`); excludes live/corrupt DB files from raw sync. |
+| `radarr-config` | `media/radarr-config` | `ziti` | `radarr.db` + `logs.db` (`WAL`) | **App-supported weekly export:** stages & offline-verifies newest `Backups/scheduled/radarr_backup_*.zip` (`testzip()` + `PRAGMA integrity_check`); excludes live `.db*` from raw sync. |
 | `sonarr-config` | `media/sonarr-config` | `ziti` | Active DB in **PostgreSQL** (`pgBackRest`); legacy frozen `sonarr.db*`/`logs.db*` (Feb 8 2026) | **App-supported zip + PGO:** validates newest `sonarr_backup_*.zip` (`config.xml` + `INFO`); excludes legacy `.db*` from raw sync. |
-| `jellyfin-config` | `media/jellyfin-config` | `nova` | `data/jellyfin.db` (`WAL`, 121 MB) + legacy `library.db.old*` | **Same-node `.backup` CronJob:** `media/jellyfin-backup` pinned to `nova` with digest-pinned `python:3.12.8-alpine3.21` + offline `PRAGMA integrity_check`; `pvc-backup` stages & re-verifies `/config/backups/<date>/jellyfin.db` and excludes live `data/*.db*`. (Note: `jellyfin` sets `DOTNET_SYSTEM_IO_DISABLEFILELOCKING=true`.) |
-| `frigate-config` | `home/frigate-config-v1` | `nova` | `frigate.db` (`WAL` + `vec0`, 62 MB + `-wal`/`-shm`), static `backup.db` | **App integration required:** Frigate 0.18.2 has no DB backup API. Live `.db*` excluded from raw sync (no fallback raw copy); auto-ingests `/data/backups/frigate-*.db` once app exporter is added; records `app_integration_required` in `manifest.json`. |
-| `grafana` | `monitoring/grafana` | `nova` | `grafana.db` (rollback journal `01 01`, 4.9 MB) | **App integration required:** Live `.db*` excluded from raw sync; auto-ingests `backups/grafana-*.db` once Grafana API or `nova`-pinned `.backup` exporter is added. |
-| `sabnzbd-config` | `media/sabnzbd-config` | `ziti` | `admin/history1.db` (rollback journal `01 01`, 94 KB) | **App integration required:** Live `.db*` excluded from raw sync; auto-ingests `admin/backups/history1-*.db` once `ziti`-pinned `.backup` exporter is added. |
-| `syncthing-config` | `backups/syncthing-config` | `nova` | `config/index-v2/{main,folder.*}.db` (`WAL`, rebuildable index cache) | Durable identity/config (`config.xml`, `cert.pem`, `key.pem`, `https-*.pem`) synced directly; `index-v2/*.db*` excluded from raw sync. |
-| `filebrowser-config` | `media/filebrowser-config` | `ziti` | PVC has `settings.json` only (`filebrowser.db` BoltDB is on ephemeral container rootfs) | Synced (`settings.json`). Note: `filebrowser` is an unmapped orphan whose DB is outside the PVC. |
-| `birdweather-media`, `esphome-config`, `mosquitto-config`, `recipes-media`, `recipes-static`, `satisfactory-backups`, `satisfactory-saved`, `speakr-instance`, `speakr-uploads`, `zwave-js-ui-config` | Various | Various | No SQLite stores (`recipes`/`birdweather`/`speakr` use PostgreSQL; `zwave-js-ui` uses JSONL + `*.lock/`) | Direct non-destructive `aws s3 sync`; fail-closed scan rejects any unexpected `.db`/`.sqlite`/`-wal`/`-shm` file. |
+| `jellyfin-config` | `media/jellyfin-config` | `nova` | `data/jellyfin.db` (`WAL`, 121 MB) + legacy `library.db.old*` | **Daily non-root same-node `.backup` CronJob:** `media/jellyfin-backup` (`30 23 * * * America/Los_Angeles`, UID/GID `568:568`, pinned to `nova`, no pruning/deletes, monitored by `JellyfinBackup*` alerts) writes offline-verified snapshots under `backups/<timestamp>/`; `pvc-backup` stages & re-verifies `backups/*/jellyfin.db` (`max_age_hours: 36`) and excludes live `data/*.db*`. |
+| `frigate-config` | `home/frigate-config-v1` | `nova` | `frigate.db` (`WAL` + `vec0`, 62 MB + `-wal`/`-shm`), static `backup.db` | **Required exporter (currently missing -> explicit failure):** live `.db*` excluded from raw sync; non-DB configs still protected; missing `backups/frigate-*.db` marks PVC `failed` (`missing_exporter`), sets run `status="partial"`, skips `latest-complete.json`, and exits non-zero to alert. |
+| `grafana` | `monitoring/grafana` | `nova` (unpinned) | `grafana.db` (rollback journal `01 01`, 4.9 MB) | **Required exporter (currently missing -> explicit failure):** live `.db*` excluded from raw sync; non-DB configs still protected; missing `backups/grafana-*.db` marks PVC `failed` (`missing_exporter`), sets run `status="partial"`, skips `latest-complete.json`, and exits non-zero to alert. |
+| `sabnzbd-config` | `media/sabnzbd-config` | `ziti` (unpinned) | `admin/history1.db` (rollback journal `01 01`, 94 KB) | **Required exporter (currently missing -> explicit failure):** live `.db*` excluded from raw sync; non-DB configs still protected; missing `admin/backups/history1-*.db` marks PVC `failed` (`missing_exporter`), sets run `status="partial"`, skips `latest-complete.json`, and exits non-zero to alert. |
+| `syncthing-config` | `backups/syncthing-config` | `nova` | `config/index-v2/{main,folder.*}.db` (`WAL`, rebuildable index cache) | Durable identity/config (`config.xml`, `cert.pem`, `key.pem`, `https-*.pem`) synced directly; `config/index-v2/*.db*` and `config/index-v2/.tmp/*` excluded as rebuildable caches (unexpected DBs elsewhere still fail). |
+| `filebrowser-config` | `media/filebrowser-config` | `ziti` | PVC has `settings.json` only (`filebrowser.db` BoltDB is on ephemeral container rootfs) | Synced (`settings.json`). Note: `filebrowser` DB is outside the PVC on ephemeral rootfs. |
+| `birdweather-media`, `esphome-config`, `mosquitto-config`, `recipes-media`, `recipes-static`, `satisfactory-backups`, `satisfactory-saved`, `speakr-instance`, `speakr-uploads`, `zwave-js-ui-config` | Various | Various | No SQLite stores (`recipes`/`birdweather`/`speakr` use PostgreSQL; `zwave-js-ui` uses JSONL + `*.lock/`) | Direct non-destructive `aws s3 sync --no-follow-symlinks`; fail-closed scan rejects any unexpected `.db`/`.sqlite`/`-wal`/`-shm` file (disabling sync for that offending PVC only, without dropping healthy PVCs). |
 
-## 3. Target Paths, Retention, Location Authorization, & Bounded Spend
+## 3. Verified S3 Bucket Metadata, Bounded Growth, & Retention
 
-- **Destination bucket & prefix:** `s3://boundcorp-backups-eu-north-1/homeops-backup-nfs` (`eu-north-1`), using existing `Secret/pvc-backup-s3` (`${SECRET_VOLSYNC_AWS_ACCESS_KEY_ID}` / `${SECRET_VOLSYNC_AWS_SECRET_ACCESS_KEY}`). No new credentials are provisioned or migrated.
-- **Dated non-destructive sets (no `--delete`, no pruning):**
-  - `sets/<YYYY-MM-DD>/<UTC_TIMESTAMP>-<POD_NAME>/files/<pvc>/` — non-DB config & media files
-  - `sets/<YYYY-MM-DD>/<UTC_TIMESTAMP>-<POD_NAME>/snapshots/<pvc>/` — offline-verified DB snapshots/archives
-  - `sets/<YYYY-MM-DD>/<UTC_TIMESTAMP>-<POD_NAME>/manifest.json` — SHA-256, byte size, `PRAGMA integrity_check`, `PRAGMA quick_check`, schema table names & counts (no row contents/PII)
-  - `status/runs/<RUN_ID>.json` — per-attempt status (uploaded even on failure)
-  - `status/latest-complete.json` — updated only when `errors == 0`
-- **Bounded spend:** Staging only the latest verified HA `.tar` per dated set avoids re-uploading all 8 rolling `.tar` files (~3.5 GiB saved/day), bounding one scheduled cycle to ~10 GiB and one isolated restore check to a single selected artifact (~534 MB for HA, ~121 MB for Jellyfin, or ~1.6 MB for Radarr). `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 600`, `activeDeadlineSeconds: 3600`, and `backoffLimit: 1` prevent runaway duplicate jobs; `.stage-failed` skips bulk S3 sync so failed preflight runs do not waste upload bandwidth.
+Read-only AWS S3 inspection via `Secret/pvc-backup-s3` (`boundcorp-backups-eu-north-1`, `eu-north-1`) verified:
+- **Versioning:** `Status: Enabled`
+- **Lifecycle Configuration (`retain-noncurrent-backups-30-days`, `Status: Enabled`, bucket-wide `Prefix: ""`):**
+  - `NoncurrentVersionExpiration`: `NoncurrentDays: 30`
+  - `AbortIncompleteMultipartUpload`: `DaysAfterInitiation: 7`
 
-## 4. Proposed Application-Side Integrations (Separate Follow-Up / Approval)
+To prevent ~5–9 GiB/day of unpruned current-version object duplication while never running `--delete`:
+- **Non-DB PVC files (`files/<pvc>/`):** `aws s3 sync --no-follow-symlinks` syncs to the stable versioned prefix `s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/files/<pvc>/`. Unchanged files (e.g., ~5+ GiB of static Jellyfin metadata/artwork, `birdweather-media`, `speakr-uploads`, `esphome-config`) are skipped by `aws s3 sync`; modified files create a new object version while AWS S3 automatically expires noncurrent versions after 30 days. Deleted local files are never deleted on S3, and legacy `<pvc>/` folders remain untouched.
+- **Dated verified SQLite/app snapshots (`sets/<YYYY-MM-DD>/<RUN_ID>/`):**
+  - `sets/<YYYY-MM-DD>/<RUN_ID>/snapshots/<pvc>/` — offline-verified DB snapshots only (~658 MB/day vs ~5–9 GiB/day for all files).
+  - `sets/<YYYY-MM-DD>/<RUN_ID>/manifest.json` — finalized **after** uploads complete with SHA-256, byte size, `PRAGMA integrity_check`, `PRAGMA quick_check`, schema table names/counts only, and exact `status` (`succeeded`, `partial`, or `failed`), `complete` (`true`/`false`), `staging_status`, `upload_status`, `upload_errors`, and `upload_failed_pvcs`.
+- **Status markers:**
+  - `status/runs/<RUN_ID>.json` — finalized per-attempt manifest uploaded even on partial/failed runs (never reports `succeeded` when staging or upload errors occurred).
+  - `status/latest-complete.json` — updated **only** when `stage_errors == 0`, `upload_errors == 0`, `status == "succeeded"`, and manifest/run-status uploads succeeded.
+- **Resource bounds:** `staging` `emptyDir.sizeLimit: 4Gi`, `tmp` `emptyDir.sizeLimit: 2Gi` (`TMPDIR=/tmp`), container CPU/memory limits, `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 600`, `activeDeadlineSeconds: 3600`, `backoffLimit: 1`. (Optional future lifecycle expiration on `sets/` prefix requires separate Lee approval.)
 
-No live DB mutations, checkpoints, quiesces, or unsafe openings are performed:
-1. **Frigate (`home/frigate`):** Add an authenticated backup endpoint or periodic in-process `SqliteVecQueueDatabase` `.backup()` task (or co-located `nova` sidecar using `ghcr.io/blakeblackshear/frigate:0.18.2` with `/usr/local/lib/vec0`) writing offline-verified snapshots to `/data/backups/frigate-YYYYMMDDTHHMMSSZ.db` (retaining 7 days locally). `pvc_backup.py` will automatically pick them up once present.
-2. **Grafana (`monitoring/grafana`):** Either provision a read-only Grafana API export token (requires explicit credential authorization) or add a `nova`-pinned CronJob running `sqlite3 .backup` on rollback-journal `/var/lib/grafana/grafana.db` into `/var/lib/grafana/backups/grafana-YYYYMMDDTHHMMSSZ.db` with offline `PRAGMA integrity_check`.
-3. **SABnzbd (`media/sabnzbd`):** Add a `ziti`-pinned CronJob running `sqlite3 .backup` on rollback-journal `/config/admin/history1.db` into `/config/admin/backups/history1-YYYYMMDDTHHMMSSZ.db` with offline `PRAGMA integrity_check`.
-4. **Radarr (`media/radarr`):** Optionally reduce Radarr UI `BackupInterval` from 7 days to 1 day (or wire an API-key secret for `POST /api/v3/command` `{"name":"Backup"}`).
+## 4. App-Supported Integration Blockers for Frigate, Grafana, & SABnzbd (Deploy Gated)
 
-## 5. Safe Deployment, Isolated Restore Check, & Rollback Plan
+No app-supported DB snapshot exporter mechanism could be proven safe without live app/credential/node-placement changes, so no unsafe raw DB/WAL copies, `immutable=1` NFS tricks, or unapproved exporters are deployed:
 
-### Deployment Steps (only after coordinator / Lee approval)
-1. Confirm blockers in Section 6 are cleared (or accepted by Lee).
-2. Merge PR on `leewardbound/sqlite-protection-1219` to `main` and wait for Flux `cluster-apps` reconciliation (~30m or `flux reconcile ks cluster-apps -n flux-system --with-source`).
-3. Verify `CronJob/pvc-backup` (`backups`), `ConfigMap/pvc-backup-scripts` (`backups`), `PrometheusRule/homeops-backup-alerts` (`backups`), and `CronJob/jellyfin-backup` (`media`) updated cleanly via `kubectl get`.
-4. Trigger **one** bounded manual backup run (`kubectl --context home -n backups create job --from=cronjob/pvc-backup pvc-backup-verify-$(date +%s)`), observe pod logs, confirm `errors=0`, inspect `manifest.json`, and verify `PvcBackupPodFailed` / `PvcBackupJobFailed` alerts remain clear (or fire on injected test failure).
+1. **Frigate (`home/frigate`, `frigate.db`, WAL + `vec0` on `nova` `nfs-titan-nvme`):**
+   - **Precise blocker:** Frigate `0.18.2` has no HTTP database snapshot/backup API. It runs `SqliteVecQueueDatabase` (WAL mode + `sqlite-vec` `vec0` extension) over NFSv4.2 (`local_lock=none`), where `frigate.db` + `-wal`/`-shm` require Frigate's in-process write queue/checkpointing; additionally `python:3.12.8-alpine3.21` lacks `vec0` for `PRAGMA integrity_check` on `vec0` virtual tables.
+   - **Safe path forward (gated):** Add an in-process authenticated backup endpoint or periodic `SqliteVecQueueDatabase` `.backup()` task in Frigate (or a `nova`-pinned RW exporter using `ghcr.io/blakeblackshear/frigate:0.18.2` with `vec0` loaded and matching offline verification).
+2. **Grafana (`monitoring/grafana`, `grafana.db`, rollback journal on `nfs-titan-nvme`):**
+   - **Precise blocker:** Grafana has no HTTP API to export `grafana.db` (dashboard/datasource JSON APIs omit users and encrypted datasource credentials and would require provisioning an Admin API token/secret). Additionally, `monitoring/grafana` HelmRelease has no `nodeSelector` (`grafana` can schedule on `nova` or `ziti`), and `nfs-titan-nvme` uses `local_lock=none`, so an unpinned external `.backup` pod is unsafe across hosts.
+   - **Safe path forward (gated):** Either migrate Grafana to HomeOps PostgreSQL (`pgBackRest`), or pin `monitoring/grafana` to a single node (or `podAffinity` co-locate a `472:472` RW `sqlite3 .backup` CronJob) after validating same-node NFSv4.2 rollback-journal locking.
+3. **SABnzbd (`media/sabnzbd`, `admin/history1.db`, rollback journal on `nfs-titan-nvme`):**
+   - **Precise blocker:** SABnzbd's `mode=config&name=create_backup` API backs up only `sabnzbd.ini`, not `admin/history1.db`. Furthermore, `media/sabnzbd` HelmRelease has no `nodeSelector` and runs on `nfs-titan-nvme` (`local_lock=none`), so an unpinned external `.backup` pod is unsafe.
+   - **Safe path forward (gated):** Pin `media/sabnzbd` to a node (or `podAffinity` co-locate a `568:568` RW `sqlite3 .backup` CronJob) after validating same-node NFSv4.2 rollback-journal locking.
 
-### One Isolated Restore Check (only after a completed backup set exists)
-1. Select one completed dated `SET_PREFIX` and `SNAPSHOT_RELPATH` (e.g., `home-assistant-config` `Custom_backup_*.tar`) from `manifest.json`.
-2. Instantiate an isolated one-shot Job from `kubernetes/apps/backups/restore-check/job-template.yaml` (no live PVC mounts, no connection to Home Assistant/Radarr/Jellyfin) — or run `restore_verify.py` into a private `0700` scratch directory on `devbox`.
-3. Confirm `restore-check-report.json` reports `sha256_matched: true`, `bytes_matched: true`, `integrity_check: "ok"`, `quick_check: "ok"`, and schema table names + counts only (zero row contents/PII).
-4. **Keep the restored scratch data** (no deletes) until the owner approves cleanup.
-5. After verified rollout + isolated restore check, record a new follow-up journal entry in `docs/sre-audit/journals/` without editing `2026-12-18.md`.
+Until these 3 exporters are implemented/approved (or explicitly waived from `pvc-backup` scope by Lee), `pvc-backup` remains gated from clean `status="succeeded"` runs: it protects the other 16 PVCs + 4 verified SQLite/app snapshots (`home-assistant-config`, `jellyfin-config`, `radarr-config`, `sonarr-config`) while failing loudly with `status="partial"`, exit `1`, and firing `PvcBackupPodFailed` / `PvcBackupJobFailed` / `PvcBackupStale`.
+
+## 5. Safe Deployment Sequencing, Isolated Restore Check, & Rollback Plan
+
+### Safe Deployment Sequencing (ONLY after Lee / coordinator approval)
+1. **Gate check:** Confirm with Lee whether to (a) deploy safe Frigate/Grafana/SABnzbd exporters first before turning `pvc-backup` green, or (b) proceed with rollout expecting `pvc-backup` to protect the 16 healthy datasets while alerting on the 3 missing exporters.
+2. **Merge PR #15** (`leewardbound/sqlite-protection-1219` -> `main`) and wait for Flux reconciliation (`cluster-apps`).
+3. **Verify resources & alerts:** Confirm `CronJob/jellyfin-backup` (`media`), `PrometheusRule/jellyfin-backup-alerts` (`media`), `CronJob/pvc-backup` (`backups`), `ConfigMap/pvc-backup-scripts` (`backups`), and `PrometheusRule/homeops-backup-alerts` (`backups`) reconciled cleanly.
+4. **Seed daily `jellyfin-backup` first:** Run one manual `jellyfin-backup` job (`kubectl --context home -n media create job --from=cronjob/jellyfin-backup jellyfin-backup-seed-<ts>`) so a fresh (<36h) verified `jellyfin.db` snapshot exists before `pvc-backup` runs.
+5. **Run ONE bounded `pvc-backup` job:** Trigger one manual `pvc-backup` job, verify `files/<pvc>/` and `sets/<date>/<run_id>/` uploads, confirm `manifest.json` accurately records `status` (`succeeded` if all 3 exporters landed, `partial` otherwise), and confirm `latest-complete.json` is updated **only** on `status="succeeded"`.
+
+### One Isolated Restore Check (no TTL / no autodeletion)
+1. Select one completed dated `SET_PREFIX` and `SNAPSHOT_RELPATH` (e.g., `snapshots/home-assistant-config/Custom_backup_*.tar`) from `manifest.json`.
+2. Run `kubernetes/apps/backups/restore-check/job-template.yaml` (which omits `ttlSecondsAfterFinished` and mounts no live PVCs) or `restore_verify.py` into a private `0700` scratch directory (`--allow-partial` only if deliberately testing a healthy snapshot from a `partial` set).
+3. Verify `restore-check-report.json` shows `sha256_matched: true`, `bytes_matched: true`, `integrity_check: "ok"`, `quick_check: "ok"`, and schema table names + counts only.
+4. **Retain the restored scratch artifacts** (zero autodeletion / no TTL) until Lee approves cleanup.
 
 ### Rollback Plan
-1. `git revert <merge-commit>` on `main` and push (Flux reconciles `pvc-backup-cronjob.yaml`, `kustomization.yaml`, `prometheusrule.yaml`, and `jellyfin-backup.yaml` back to prior state).
-2. Because all uploads use non-destructive `sets/<date>/<run_id>/` prefixes without `--delete`, rolling back never removes or corrupts existing S3 backup sets.
-
-## 6. Acceptance Criteria & Precise Blockers
-
-- **Acceptance criteria:**
-  - `tests/test_pvc_backup.py` passes (concurrent WAL writer, corrupt/truncated snapshots, path traversal, retry/timeout dated sets, retained existing data, isolated restore check without PII).
-  - `kubectl kustomize kubernetes/apps/backups` and `kubectl kustomize kubernetes/apps/media/jellyfin/app` render cleanly.
-  - One live manual `pvc-backup` run succeeds with `errors=0`, produces `manifest.json` + `status/latest-complete.json`, and zero `--delete` calls.
-  - One isolated `restore_verify.py` check passes SHA-256, byte size, and offline `PRAGMA integrity_check`.
-- **Precise blockers before production reliance:**
-  1. **Coordinator / Lee review & merge approval** required before any cluster deployment, manual backup job, or restore check runs.
-  2. **S3 bucket versioning & lifecycle retention** on `s3://boundcorp-backups-eu-north-1` remain `unknown` until verified with Lee/AWS owner (required to protect against external deletions and manage long-term dated-set growth).
-  3. **Frigate, Grafana, & SABnzbd DB exports** are not yet emitted by those apps; until the Section 4 application-side integrations are approved and deployed, `pvc-backup` protects their non-DB configs and marks their live SQLite files `app_integration_required` (preventing `BadDigest` crashes and corrupt raw uploads, but leaving those 3 DBs unexported until app integration lands).
+1. `git revert <merge-commit>` on `main` and push; Flux reconciles `backups` and `media/jellyfin` back to prior state.
+2. Because no `--delete` or S3 pruning is performed, rollback never removes existing S3 backup data.

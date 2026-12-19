@@ -5,7 +5,7 @@ metadata:
   name: jellyfin-backup
   namespace: media
 spec:
-  schedule: "0 3 1 * *"  # 3am on the 1st of every month
+  schedule: "30 23 * * *"  # Daily at 23:30 America/Los_Angeles (before midnight pvc-backup)
   timeZone: America/Los_Angeles
   startingDeadlineSeconds: 600
   concurrencyPolicy: Forbid
@@ -20,6 +20,12 @@ spec:
           restartPolicy: Never
           automountServiceAccountToken: false
           enableServiceLinks: false
+          securityContext:
+            runAsUser: 568
+            runAsGroup: 568
+            runAsNonRoot: true
+            fsGroup: 568
+            fsGroupChangePolicy: OnRootMismatch
           # Schedule on the same node as Jellyfin so NFSv4.2 WAL -shm page cache
           # and POSIX locks stay within one kernel host.
           nodeSelector:
@@ -27,20 +33,24 @@ spec:
           containers:
             - name: backup
               image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+              env:
+                - name: TMPDIR
+                  value: /tmp
               command:
                 - python3
                 - -c
                 - |
-                  import os, shutil, sqlite3, time
-                  from datetime import datetime
+                  import os, shutil, sqlite3
+                  from datetime import datetime, timezone
                   from pathlib import Path
 
-                  today = datetime.now().strftime("%Y-%m-%d")
-                  backup_dir = Path("/config/backups") / today
+                  stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+                  backup_dir = Path("/config/backups") / stamp
                   tmp_dir = Path("/tmp/jf-backup")
                   tmp_dir.mkdir(parents=True, exist_ok=True)
                   backup_dir.mkdir(parents=True, exist_ok=True)
 
+                  backed_up = []
                   for name in ("jellyfin.db", "library.db"):
                       src = Path("/config/data") / name
                       if not src.is_file():
@@ -64,28 +74,24 @@ spec:
                       staged = backup_dir / f".{name}.tmp"
                       shutil.copy2(tmp_db, staged)
                       os.replace(staged, dst_db)
+                      backed_up.append(name)
                       print(f"Verified and backed up {name}: {dst_db.stat().st_size} bytes")
+
+                  if "jellyfin.db" not in backed_up:
+                      raise RuntimeError("Required /config/data/jellyfin.db missing; refusing silent skip")
 
                   cfg_src = Path("/config/config")
                   cfg_dst = backup_dir / "config"
                   if cfg_src.is_dir():
-                      if cfg_dst.exists():
-                          shutil.rmtree(cfg_dst)
-                      shutil.copytree(cfg_src, cfg_dst)
-
-                  cutoff = time.time() - 180 * 86400
-                  for entry in Path("/config/backups").iterdir():
-                      if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                          shutil.rmtree(entry)
-                          print(f"Pruned old backup dir {entry.name}")
+                      shutil.copytree(cfg_src, cfg_dst, symlinks=False, dirs_exist_ok=True)
               securityContext:
-                runAsUser: 0
+                runAsUser: 568
                 runAsGroup: 568
+                runAsNonRoot: true
                 readOnlyRootFilesystem: true
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: ["ALL"]
-                  add: ["DAC_OVERRIDE", "DAC_READ_SEARCH"]
               resources:
                 requests:
                   cpu: 50m

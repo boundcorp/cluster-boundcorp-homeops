@@ -19,15 +19,36 @@ import sys
 import tarfile
 import zipfile
 
-from pvc_backup import _ensure_within_dir, sha256_file, verify_sqlite_offline
+from pvc_backup import _ensure_within_dir, _is_safe_regular_file, sha256_file, verify_sqlite_offline
+
+
+def _validate_staged_relpath(staged_relpath: object, pvc_name: str, local_set_dir: Path | None) -> Path:
+    """Validate manifest staged_relpath against path traversal, symlinks, and PVC scope."""
+    if not isinstance(staged_relpath, str) or not staged_relpath:
+        raise ValueError(f"Invalid staged_relpath: {staged_relpath!r}")
+    if "\\" in staged_relpath or "\x00" in staged_relpath or staged_relpath.startswith("/"):
+        raise ValueError(f"Unsafe staged_relpath: {staged_relpath!r}")
+    parts = Path(staged_relpath).parts
+    if len(parts) < 3 or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unsafe staged_relpath segments: {staged_relpath!r}")
+    if parts[0] != "snapshots" or parts[1] != pvc_name:
+        raise ValueError(
+            f"staged_relpath {staged_relpath!r} must reside under snapshots/{pvc_name}/"
+        )
+    if local_set_dir is not None:
+        resolved = _ensure_within_dir(local_set_dir, staged_relpath)
+        if not _is_safe_regular_file(local_set_dir, local_set_dir / staged_relpath):
+            raise ValueError(f"staged_relpath is symlink or non-regular file: {staged_relpath!r}")
+        return resolved
+    return Path(staged_relpath)
 
 
 def _fetch_file(src_uri_or_path: str, dest: Path, local_set_dir: Path | None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if local_set_dir is not None:
-        src = local_set_dir / src_uri_or_path
-        if not src.is_file():
-            raise FileNotFoundError(f"Missing local backup artifact: {src}")
+        src = _ensure_within_dir(local_set_dir, src_uri_or_path)
+        if not _is_safe_regular_file(local_set_dir, local_set_dir / src_uri_or_path):
+            raise ValueError(f"Refusing symlink or missing local backup artifact: {src_uri_or_path!r}")
         shutil.copy2(src, dest)
         return dest
     cmd = ["aws", "s3", "cp", src_uri_or_path, str(dest), "--only-show-errors"]
@@ -92,6 +113,7 @@ def verify_isolated_restore(
     set_prefix: str | None = None,
     local_set_dir: Path | None = None,
     db_member_override: str | None = None,
+    allow_partial: bool = False,
 ) -> dict[str, object]:
     """Download and verify one snapshot into private scratch_dir without deleting it."""
     if (set_prefix is None) == (local_set_dir is None):
@@ -108,7 +130,8 @@ def verify_isolated_restore(
         _fetch_file(f"{set_prefix.rstrip('/')}/manifest.json", manifest_dest, None)
 
     manifest = json.loads(manifest_dest.read_text(encoding="utf-8"))
-    if manifest.get("status") not in ("succeeded", "degraded_unexported_sqlite"):
+    allowed_statuses = ("succeeded", "partial") if allow_partial else ("succeeded",)
+    if manifest.get("status") not in allowed_statuses:
         raise ValueError(f"Refusing to verify incomplete/failed backup set status={manifest.get('status')!r}")
 
     pvc_rec = manifest.get("pvcs", {}).get(pvc_name)
@@ -117,11 +140,12 @@ def verify_isolated_restore(
 
     snap = pvc_rec["snapshot"]
     staged_relpath = snap["staged_relpath"]
+    _validate_staged_relpath(staged_relpath, pvc_name=pvc_name, local_set_dir=local_set_dir)
     expected_sha256 = snap["sha256"]
     expected_bytes = int(snap["bytes"])
     strategy = pvc_rec["strategy"]
 
-    downloaded = scratch_dir / "downloaded" / Path(staged_relpath).name
+    downloaded = _ensure_within_dir(scratch_dir / "downloaded", Path(staged_relpath).name)
     if local_set_dir is not None:
         _fetch_file(staged_relpath, downloaded, local_set_dir)
     else:
@@ -181,6 +205,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set-prefix", default=None, help="S3 dated set prefix URI")
     parser.add_argument("--local-set-dir", type=Path, default=None, help="Local dated set directory for offline tests")
     parser.add_argument("--db-member", default=None, help="Override DB member path inside tar/zip archive")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow verifying an individual ok snapshot from a partial backup set.",
+    )
     args = parser.parse_args(argv)
 
     report = verify_isolated_restore(
@@ -189,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         set_prefix=args.set_prefix,
         local_set_dir=args.local_set_dir,
         db_member_override=args.db_member,
+        allow_partial=args.allow_partial,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
