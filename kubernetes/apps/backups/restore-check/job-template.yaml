@@ -16,6 +16,12 @@ spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       initContainers:
         - name: download-snapshot
           image: public.ecr.aws/lambda/python:3.12@sha256:9935ca3dbb043ffd9655914870cb24ee6700649cb69782761c630a5c4d490eb6
@@ -60,12 +66,13 @@ spec:
               if not set_prefix.startswith("s3://") or "REPLACE_" in set_prefix or "REPLACE_" in rel:
                   raise SystemExit("ERROR: SET_PREFIX and SNAPSHOT_RELPATH placeholders must be replaced")
 
-              Path("/scratch").mkdir(parents=True, exist_ok=True)
-              os.chmod("/scratch", 0o700)
+              scratch_work = Path("/scratch/work")
+              scratch_work.mkdir(mode=0o700, exist_ok=True)
+              os.chmod(scratch_work, 0o700)
               info = restore_verify.download_snapshot_set(
                   pvc_name=pvc,
                   set_prefix=set_prefix,
-                  scratch_set_dir=Path("/scratch/set"),
+                  scratch_set_dir=scratch_work / "set",
                   manifest_version_id=(m_vid if m_vid and not m_vid.startswith("REPLACE_") else None),
                   expected_relpath=rel,
               )
@@ -73,6 +80,7 @@ spec:
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
+            runAsNonRoot: true
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities:
@@ -98,6 +106,8 @@ spec:
           env:
             - name: TMPDIR
               value: /tmp
+            - name: HOME
+              value: /tmp
             - name: PVC_NAME
               value: "home-assistant-config"
           command:
@@ -106,11 +116,12 @@ spec:
             - |
               python3 /scripts/restore_verify.py \
                 --pvc "$PVC_NAME" \
-                --local-set-dir /scratch/set \
-                --scratch-dir /scratch/verified
+                --local-set-dir /scratch/work/set \
+                --scratch-dir /scratch/work/verified
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
+            runAsNonRoot: true
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities:

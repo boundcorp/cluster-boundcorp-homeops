@@ -28,6 +28,7 @@ import time
 import unittest
 from unittest import mock
 import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -624,6 +625,14 @@ def start_mock_s3() -> tuple[_ThreadedHTTPServer, MockVersionedS3State, str]:
 
 @unittest.skipIf(yaml is None, "PyYAML is required for manifest YAML policy checks")
 class ManifestPolicyTests(unittest.TestCase):
+    @staticmethod
+    def _parse_k8s_mem_bytes(spec: str) -> int:
+        units = {"Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "K": 1000, "M": 1000**2, "G": 1000**3}
+        for suffix, mult in units.items():
+            if spec.endswith(suffix):
+                return int(spec[: -len(suffix)]) * mult
+        return int(spec)
+
     def test_every_cronjob_mount_has_explicit_policy_and_pinned_runtime_images(self):
         docs = list(yaml.safe_load_all((REPO_ROOT / "kubernetes/apps/backups/pvc-backup-cronjob.yaml").read_text()))
         cron = next(d for d in docs if d and d.get("kind") == "CronJob")
@@ -659,6 +668,19 @@ class ManifestPolicyTests(unittest.TestCase):
         upload_env = {e["name"]: e.get("value") for e in pod_spec["containers"][0].get("env", [])}
         self.assertEqual(upload_env.get("HOME"), "/tmp")
         self.assertEqual(upload_env.get("S3_DEADLINE_SECONDS"), "3300")
+
+        stage_res = pod_spec["initContainers"][0]["resources"]
+        upload_res = pod_spec["containers"][0]["resources"]
+        self.assertEqual(stage_res["requests"]["memory"], "256Mi")
+        self.assertEqual(stage_res["limits"]["memory"], "1Gi")
+        self.assertGreaterEqual(
+            self._parse_k8s_mem_bytes(upload_res["requests"]["memory"]),
+            512 * 1024 * 1024,
+        )
+        self.assertGreaterEqual(
+            self._parse_k8s_mem_bytes(upload_res["limits"]["memory"]),
+            self._parse_k8s_mem_bytes(upload_res["requests"]["memory"]),
+        )
 
         ks = yaml.safe_load((REPO_ROOT / "kubernetes/apps/backups/kustomization.yaml").read_text())
         cm_files = ks["configMapGenerator"][0]["files"]
@@ -702,17 +724,47 @@ class ManifestPolicyTests(unittest.TestCase):
         job_text = (REPO_ROOT / "kubernetes/apps/backups/restore-check/job-template.yaml").read_text()
         job = yaml.safe_load(job_text)
         self.assertNotIn("ttlSecondsAfterFinished", job["spec"])
-        init_c = job["spec"]["template"]["spec"]["initContainers"][0]
-        verify_c = job["spec"]["template"]["spec"]["containers"][0]
+        pod_spec = job["spec"]["template"]["spec"]
+        pod_sc = pod_spec["securityContext"]
+        self.assertEqual(pod_sc["runAsUser"], 1000)
+        self.assertEqual(pod_sc["runAsGroup"], 1000)
+        self.assertTrue(pod_sc["runAsNonRoot"])
+        self.assertEqual(pod_sc["fsGroup"], 1000)
+
+        init_c = pod_spec["initContainers"][0]
+        verify_c = pod_spec["containers"][0]
         self.assertEqual(init_c["image"], PINNED_SDK_IMAGE)
         self.assertEqual(verify_c["image"], PINNED_FRIGATE_IMAGE)
         self.assertEqual(init_c["command"][0], "/var/lang/bin/python3")
+
+        for c in (init_c, verify_c):
+            sc = c["securityContext"]
+            self.assertEqual(sc["runAsUser"], 1000)
+            self.assertEqual(sc["runAsGroup"], 1000)
+            self.assertTrue(sc["runAsNonRoot"])
+            self.assertTrue(sc["readOnlyRootFilesystem"])
+            self.assertFalse(sc["allowPrivilegeEscalation"])
+            self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
+            self.assertNotIn("add", sc["capabilities"])
+            self.assertGreaterEqual(
+                self._parse_k8s_mem_bytes(c["resources"]["limits"]["memory"]),
+                self._parse_k8s_mem_bytes(c["resources"]["requests"]["memory"]),
+            )
+            self.assertNotIn("chown", "\n".join(c["command"]))
+
         init_mounts = {m["name"]: m for m in init_c["volumeMounts"]}
         self.assertTrue(init_mounts["scripts"]["readOnly"])
         init_cmd = "\n".join(init_c["command"])
         self.assertIn("SNAPSHOT_RELPATH", init_cmd)
         self.assertIn("download_snapshot_set", init_cmd)
+        self.assertIn('Path("/scratch/work")', init_cmd)
+        self.assertIn('scratch_work / "set"', init_cmd)
+        self.assertNotIn('chmod("/scratch"', init_cmd)
         self.assertNotIn("aws", init_cmd)
+
+        verify_cmd = "\n".join(verify_c["command"])
+        self.assertIn("--local-set-dir /scratch/work/set", verify_cmd)
+        self.assertIn("--scratch-dir /scratch/work/verified", verify_cmd)
 
     def test_no_delete_abort_sync_cli_pip_or_accidental_flux_envsubst(self):
         for rel in (
@@ -1902,6 +1954,476 @@ finally:
         out = res.stdout.decode("utf-8", "replace")
         err = res.stderr.decode("utf-8", "replace")
         self.assertEqual(res.returncode, 0, out + "\n" + err)
+
+    @unittest.skipIf(yaml is None, "PyYAML is required for rendered job-template tests")
+    def test_restore_job_template_rendered_commands_uid1000_root_0770_fsgroup1000(self):
+        if shutil.which("docker") is None:
+            self.skipTest("docker not available")
+
+        job = yaml.safe_load((REPO_ROOT / "kubernetes/apps/backups/restore-check/job-template.yaml").read_text())
+        pod_spec = job["spec"]["template"]["spec"]
+        pod_sc = pod_spec["securityContext"]
+        self.assertEqual(pod_sc["fsGroup"], 1000)
+        init_c = pod_spec["initContainers"][0]
+        verify_c = pod_spec["containers"][0]
+
+        tag = f"restore-e2e-{uuid.uuid4().hex[:10]}"
+        net_name = f"{tag}-net"
+        scripts_vol = f"{tag}-scripts"
+        scratch_vols = [f"{tag}-scratch-frigate", f"{tag}-scratch-ha"]
+        mock_name = f"{tag}-mock-s3"
+
+        def _render_env(container: dict[str, object], overrides: dict[str, str]) -> list[str]:
+            env_map: dict[str, str] = {}
+            for item in container.get("env", []):  # type: ignore[union-attr]
+                if "value" in item:
+                    env_map[str(item["name"])] = str(item["value"])
+            env_map.update(overrides)
+            flags: list[str] = []
+            for k, v in env_map.items():
+                flags.extend(["-e", f"{k}={v}"])
+            return flags
+
+        def _init_fsgroup_scratch(vol_name: str) -> None:
+            res = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "-v",
+                    f"{vol_name}:/scratch",
+                    "--entrypoint",
+                    "/bin/sh",
+                    PINNED_FRIGATE_IMAGE,
+                    "-ec",
+                    "chown 0:1000 /scratch && chmod 0770 /scratch",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        try:
+            subprocess.run(["docker", "network", "create", net_name], check=True, capture_output=True, text=True)
+            subprocess.run(["docker", "volume", "create", scripts_vol], check=True, capture_output=True, text=True)
+            for sv in scratch_vols:
+                subprocess.run(["docker", "volume", "create", sv], check=True, capture_output=True, text=True)
+                _init_fsgroup_scratch(sv)
+
+            # Populate scripts volume matching ConfigMap defaultMode: 0555
+            scripts_tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=scripts_tar_buf, mode="w") as tf:
+                for fname in ("pvc_backup.py", "restore_verify.py", "s3_upload.py", "run_backup.sh"):
+                    data = (SCRIPTS_DIR / fname).read_bytes()
+                    ti = tarfile.TarInfo(fname)
+                    ti.size = len(data)
+                    ti.mode = 0o555
+                    tf.addfile(ti, io.BytesIO(data))
+            pop_res = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--user",
+                    "0:0",
+                    "-v",
+                    f"{scripts_vol}:/scripts",
+                    "--entrypoint",
+                    "/var/lang/bin/python3",
+                    PINNED_SDK_IMAGE,
+                    "-c",
+                    'import io,sys,tarfile; tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())).extractall("/scripts")',
+                ],
+                input=scripts_tar_buf.getvalue(),
+                capture_output=True,
+            )
+            self.assertEqual(pop_res.returncode, 0, pop_res.stderr.decode() + pop_res.stdout.decode())
+
+            # Negative regression check: direct chmod('/scratch', 0o700) fails UID 1000 on root-owned 0770 fsGroup=1000 mount
+            neg = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--read-only",
+                    "--user",
+                    "1000:1000",
+                    "--cap-drop=ALL",
+                    "-v",
+                    f"{scratch_vols[0]}:/scratch",
+                    "--entrypoint",
+                    "/var/lang/bin/python3",
+                    PINNED_SDK_IMAGE,
+                    "-c",
+                    'import os; os.chmod("/scratch", 0o700)',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(neg.returncode, 0)
+            self.assertIn("PermissionError", neg.stderr)
+
+            # Generate realistic Frigate vec0 SQLite DB inside pinned Frigate container
+            gen_frigate_py = (
+                "import base64, importlib.util, json, sqlite3, sys, tempfile\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, '/scripts')\n"
+                "import pvc_backup\n"
+                "spec = importlib.util.spec_from_file_location('tb', '/tmp/tb.py')\n"
+                "tb = importlib.util.module_from_spec(spec); spec.loader.exec_module(tb)\n"
+                "with tempfile.TemporaryDirectory() as td:\n"
+                "    live = Path(td) / 'live.db'\n"
+                "    exp = Path(td) / 'frigate-2026-12-19T233000Z.db'\n"
+                "    tb._create_realistic_frigate_vec0_db(live, '/usr/local/lib/vec0')\n"
+                "    src = sqlite3.connect(f'file:{live}?mode=ro', uri=True)\n"
+                "    dst = sqlite3.connect(str(exp))\n"
+                "    src.backup(dst); dst.close(); src.close()\n"
+                "    ver = pvc_backup.verify_sqlite_offline(exp, require_vec0=True)\n"
+                "    print(json.dumps({'b64': base64.b64encode(exp.read_bytes()).decode('ascii'), 'verification': ver}))\n"
+            )
+            tb_tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tb_tar_buf, mode="w") as tf:
+                tb_bytes = Path(__file__).read_bytes()
+                ti = tarfile.TarInfo("tb.py")
+                ti.size = len(tb_bytes)
+                ti.mode = 0o444
+                tf.addfile(ti, io.BytesIO(tb_bytes))
+            frigate_gen = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--read-only",
+                    "--user",
+                    "1000:1000",
+                    "--cap-drop=ALL",
+                    "--tmpfs",
+                    "/tmp:rw,nosuid,size=64m",
+                    "-v",
+                    f"{scripts_vol}:/scripts:ro",
+                    "--entrypoint",
+                    "/bin/sh",
+                    PINNED_FRIGATE_IMAGE,
+                    "-ec",
+                    'python3 -c "import io,sys,tarfile; tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())).extractall(\'/tmp\')" '
+                    f'&& python3 -c "{gen_frigate_py}"',
+                ],
+                input=tb_tar_buf.getvalue(),
+                capture_output=True,
+            )
+            self.assertEqual(
+                frigate_gen.returncode,
+                0,
+                frigate_gen.stderr.decode("utf-8", "replace") + frigate_gen.stdout.decode("utf-8", "replace"),
+            )
+            frigate_gen_payload = json.loads(frigate_gen.stdout.decode("utf-8").strip())
+            frigate_db_bytes = base64.b64decode(frigate_gen_payload["b64"])
+            frigate_ver = frigate_gen_payload["verification"]
+
+            # Build HA tar fixture in memory
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ha_db = root / "ha.db"
+                _create_sqlite_db(ha_db, table="states", rows=[(1, "SECRET_HA_TOKEN")])
+                ha_tar = root / "Custom_backup_2026-12-19_03.00_001.tar"
+                _build_ha_tar(ha_tar, ha_db, wal_bytes=b"")
+                ha_tar_bytes = ha_tar.read_bytes()
+
+            set_prefix = "homeops-backup-nfs/sets/2026-12-19/20261219T120000Z-e2e"
+            frigate_rel = "snapshots/frigate-config/frigate-2026-12-19T233000Z.db"
+            ha_rel = "snapshots/home-assistant-config/Custom_backup_2026-12-19_03.00_001.tar"
+            manifest_doc = {
+                "schema_version": 1,
+                "run_id": "20261219T120000Z-e2e",
+                "status": "succeeded",
+                "pvcs": {
+                    "frigate-config": {
+                        "status": "ok",
+                        "strategy": "app_export_sqlite",
+                        "snapshot": {
+                            "staged_relpath": frigate_rel,
+                            "s3_key": f"{set_prefix}/{frigate_rel}",
+                            "s3_version_id": "v1-frigate-pinned",
+                            "sha256": hashlib.sha256(frigate_db_bytes).hexdigest(),
+                            "bytes": len(frigate_db_bytes),
+                            "verification": frigate_ver,
+                        },
+                    },
+                    "home-assistant-config": {
+                        "status": "ok",
+                        "strategy": "app_export_tar",
+                        "snapshot": {
+                            "staged_relpath": ha_rel,
+                            "s3_key": f"{set_prefix}/{ha_rel}",
+                            "s3_version_id": "v1-ha-pinned",
+                            "sha256": hashlib.sha256(ha_tar_bytes).hexdigest(),
+                            "bytes": len(ha_tar_bytes),
+                            "verification": {"tables": {"states": 1}},
+                        },
+                    },
+                },
+            }
+            manifest_bytes = json.dumps(manifest_doc, indent=2, sort_keys=True).encode("utf-8")
+
+            mock_server_py = f"""
+import base64, hashlib, http.server, importlib.util, socketserver, sys
+sys.path.insert(0, "/scripts")
+spec = importlib.util.spec_from_file_location("tb", "/tmp/stage/tb.py")
+tb = importlib.util.module_from_spec(spec); spec.loader.exec_module(tb)
+state = tb.MockVersionedS3State()
+bmap = state.bucket_map("boundcorp-backups-eu-north-1")
+for key, vid, data in (
+    ({f"{set_prefix}/{frigate_rel}"!r}, "v1-frigate-pinned", base64.b64decode({base64.b64encode(frigate_db_bytes).decode("ascii")!r})),
+    ({f"{set_prefix}/{ha_rel}"!r}, "v1-ha-pinned", base64.b64decode({base64.b64encode(ha_tar_bytes).decode("ascii")!r})),
+    ({f"{set_prefix}/manifest.json"!r}, "v1-manifest-pinned", base64.b64decode({base64.b64encode(manifest_bytes).decode("ascii")!r})),
+):
+    bmap[key] = [{{
+        "VersionId": vid,
+        "ETag": hashlib.md5(data).hexdigest(),
+        "ContentLength": len(data),
+        "ChecksumSHA256": base64.b64encode(hashlib.sha256(data).digest()).decode("ascii"),
+        "ChecksumType": "FULL_OBJECT",
+        "IsLatest": True,
+        "Data": data,
+    }}]
+
+class Handler(tb._MockVersionedS3Handler):
+    pass
+Handler.state = state
+
+class Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+srv = Srv(("0.0.0.0", 18080), Handler)
+print("MOCK_S3_READY", flush=True)
+srv.serve_forever()
+"""
+            mock_tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=mock_tar_buf, mode="w") as tf:
+                for rel, data in (
+                    ("tb.py", Path(__file__).read_bytes()),
+                    ("mock_srv.py", mock_server_py.encode("utf-8")),
+                ):
+                    ti = tarfile.TarInfo(rel)
+                    ti.size = len(data)
+                    ti.mode = 0o555
+                    tf.addfile(ti, io.BytesIO(data))
+
+            subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    mock_name,
+                    "--network",
+                    net_name,
+                    "--tmpfs",
+                    "/tmp:rw,nosuid,size=64m",
+                    "-v",
+                    f"{scripts_vol}:/scripts:ro",
+                    "--entrypoint",
+                    "/bin/sh",
+                    PINNED_SDK_IMAGE,
+                    "-ec",
+                    "mkdir -p /tmp/stage && sleep 300",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            # Copy mock payload and start server in detached container via docker exec -d
+            # Better: start server directly as PID 1 after piping tar! Actually let's pass payload via python -c env/stdin?
+            # Instead, write tar into mock container and exec mock_srv.py in background, wait for HTTP ready.
+            subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "-i",
+                    mock_name,
+                    "/var/lang/bin/python3",
+                    "-c",
+                    'import io,sys,tarfile; tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())).extractall("/tmp/stage")',
+                ],
+                input=mock_tar_buf.getvalue(),
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "-d",
+                    mock_name,
+                    "/bin/sh",
+                    "-c",
+                    "/var/lang/bin/python3 /tmp/stage/mock_srv.py >/tmp/mock.log 2>&1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            wait_res = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    net_name,
+                    "--entrypoint",
+                    "/var/lang/bin/python3",
+                    PINNED_SDK_IMAGE,
+                    "-c",
+                    f"import time, urllib.request\n"
+                    f"for _ in range(50):\n"
+                    f"    try:\n"
+                    f"        urllib.request.urlopen('http://{mock_name}:18080/health', timeout=1)\n"
+                    f"    except urllib.error.HTTPError:\n"
+                    f"        break\n"
+                    f"    except Exception:\n"
+                    f"        time.sleep(0.1)\n"
+                    f"else:\n"
+                    f"    raise SystemExit('mock-s3 did not become ready')\n",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if wait_res.returncode != 0:
+                log_res = subprocess.run(["docker", "exec", mock_name, "cat", "/tmp/mock.log"], capture_output=True, text=True)
+                self.fail(f"mock-s3 failed to start: {wait_res.stderr}\n{log_res.stdout}\n{log_res.stderr}")
+
+            scenarios = (
+                ("frigate-config", frigate_rel, "v1-frigate-pinned", scratch_vols[0]),
+                ("home-assistant-config", ha_rel, "v1-ha-pinned", scratch_vols[1]),
+            )
+            for pvc_name, relpath, expected_vid, scratch_vol in scenarios:
+                dl_env = _render_env(
+                    init_c,
+                    {
+                        "AWS_ACCESS_KEY_ID": "test-ak",
+                        "AWS_SECRET_ACCESS_KEY": "test-sk",
+                        "AWS_ENDPOINT_URL_S3": f"http://{mock_name}:18080",
+                        "SET_PREFIX": f"s3://boundcorp-backups-eu-north-1/{set_prefix}",
+                        "MANIFEST_VERSION_ID": "v1-manifest-pinned",
+                        "SNAPSHOT_RELPATH": relpath,
+                        "PVC_NAME": pvc_name,
+                    },
+                )
+                dl_res = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--network",
+                        net_name,
+                        "--read-only",
+                        "--user",
+                        f"{init_c['securityContext']['runAsUser']}:{init_c['securityContext']['runAsGroup']}",
+                        "--cap-drop=ALL",
+                        "--tmpfs",
+                        "/tmp:rw,nosuid,size=64m",
+                        "-v",
+                        f"{scratch_vol}:/scratch",
+                        "-v",
+                        f"{scripts_vol}:/scripts:ro",
+                        *dl_env,
+                        "--entrypoint",
+                        init_c["command"][0],
+                        init_c["image"],
+                        *init_c["command"][1:],
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(dl_res.returncode, 0, f"{pvc_name} init failed:\n{dl_res.stdout}\n{dl_res.stderr}")
+                self.assertIn(f"version={expected_vid}", dl_res.stdout)
+
+                vf_env = _render_env(verify_c, {"PVC_NAME": pvc_name})
+                vf_res = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--read-only",
+                        "--user",
+                        f"{verify_c['securityContext']['runAsUser']}:{verify_c['securityContext']['runAsGroup']}",
+                        "--cap-drop=ALL",
+                        "--tmpfs",
+                        "/tmp:rw,nosuid,size=64m",
+                        "-v",
+                        f"{scratch_vol}:/scratch",
+                        "-v",
+                        f"{scripts_vol}:/scripts:ro",
+                        *vf_env,
+                        "--entrypoint",
+                        verify_c["command"][0],
+                        verify_c["image"],
+                        *verify_c["command"][1:],
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(vf_res.returncode, 0, f"{pvc_name} verify failed:\n{vf_res.stdout}\n{vf_res.stderr}")
+                report = json.loads(vf_res.stdout)
+                self.assertEqual(report["pvc"], pvc_name)
+                self.assertTrue(report["version_id_pinned"])
+                self.assertEqual(report["s3_version_id"], expected_vid)
+                self.assertTrue(report["sha256_matched"])
+                self.assertTrue(report["bytes_matched"])
+                self.assertEqual(report["integrity_check"], "ok")
+                self.assertEqual(report["quick_check"], "ok")
+                self.assertEqual(report["scratch_dir"], "/scratch/work/verified")
+                if pvc_name == "frigate-config":
+                    self.assertIn("vec_thumbnails", report["vec0_tables"])
+                    self.assertEqual(report["tables"]["vec_thumbnails"], 2)
+                else:
+                    self.assertEqual(report["tables"], {"states": 1})
+
+                # Verify exact ownership & permissions on /scratch and its private child tree
+                inspect_py = (
+                    "import json, os, stat\n"
+                    "info = {}\n"
+                    "for p in ('/scratch', '/scratch/work', '/scratch/work/set', '/scratch/work/verified', '/scratch/work/verified/restore-check-report.json'):\n"
+                    "    st = os.stat(p)\n"
+                    "    info[p] = {'uid': st.st_uid, 'gid': st.st_gid, 'mode': oct(stat.S_IMODE(st.st_mode))}\n"
+                    "print(json.dumps(info))\n"
+                )
+                ins_res = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--user",
+                        "0:0",
+                        "-v",
+                        f"{scratch_vol}:/scratch:ro",
+                        "--entrypoint",
+                        "/var/lang/bin/python3",
+                        PINNED_SDK_IMAGE,
+                        "-c",
+                        inspect_py,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(ins_res.returncode, 0, ins_res.stderr)
+                fs_info = json.loads(ins_res.stdout)
+                self.assertEqual(fs_info["/scratch"], {"uid": 0, "gid": 1000, "mode": "0o770"})
+                self.assertEqual(fs_info["/scratch/work"]["uid"], 1000)
+                self.assertEqual(fs_info["/scratch/work"]["mode"], "0o700")
+                self.assertEqual(fs_info["/scratch/work/set"]["uid"], 1000)
+                self.assertEqual(fs_info["/scratch/work/set"]["mode"], "0o700")
+                self.assertEqual(fs_info["/scratch/work/verified"]["uid"], 1000)
+                self.assertEqual(fs_info["/scratch/work/verified"]["mode"], "0o700")
+                self.assertEqual(fs_info["/scratch/work/verified/restore-check-report.json"]["uid"], 1000)
+        finally:
+            subprocess.run(["docker", "rm", "-f", mock_name], capture_output=True)
+            for sv in scratch_vols:
+                subprocess.run(["docker", "volume", "rm", "-f", sv], capture_output=True)
+            subprocess.run(["docker", "volume", "rm", "-f", scripts_vol], capture_output=True)
+            subprocess.run(["docker", "network", "rm", net_name], capture_output=True)
 
 
 if __name__ == "__main__":
