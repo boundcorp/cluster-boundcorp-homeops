@@ -2,9 +2,10 @@
 """Isolated non-production SQLite snapshot restore verification.
 
 Downloads a single completed snapshot artifact + manifest.json from a dated
-backup set into a private (0700) ephemeral scratch directory using exact pinned
-S3 VersionIds (`aws s3api get-object --version-id`), verifies SHA-256 and byte
-size against the manifest, extracts offline if archived, runs SQLite
+backup set into a private (0700) ephemeral scratch directory using a persistent
+`boto3`/`botocore` S3 client with exact pinned S3 `VersionId` (`get_object` with
+`VersionId` and `ChecksumMode="ENABLED"`), verifies SHA-256 and byte size
+against the manifest, extracts offline if archived, runs SQLite
 integrity_check (with pinned vec0.so when required) and schema table-name +
 row-count checks only (no row contents or PII), and preserves the scratch
 directory without deleting restored files.
@@ -12,29 +13,15 @@ directory without deleting restored files.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tarfile
 import zipfile
 
 from pvc_backup import _ensure_within_dir, _is_safe_regular_file, sha256_file, verify_sqlite_offline
-
-
-def _parse_s3_uri(s3_uri: str) -> tuple[str, str]:
-    if not s3_uri.startswith("s3://"):
-        raise ValueError(f"Invalid S3 URI: {s3_uri!r}")
-    rest = s3_uri[len("s3://") :].strip("/")
-    if not rest:
-        raise ValueError(f"Missing bucket in S3 URI: {s3_uri!r}")
-    if "/" not in rest:
-        return rest, ""
-    bucket, prefix = rest.split("/", 1)
-    return bucket, prefix.strip("/")
+from s3_upload import S3Client, join_key, parse_s3_uri
 
 
 def _validate_staged_relpath(staged_relpath: object, pvc_name: str, local_set_dir: Path | None) -> Path:
@@ -65,60 +52,6 @@ def _fetch_local_file(relpath: str, dest: Path, local_set_dir: Path) -> Path:
         raise ValueError(f"Refusing symlink or missing local backup artifact: {relpath!r}")
     shutil.copy2(src, dest)
     return dest
-
-
-def _fetch_s3_object(
-    bucket: str,
-    key: str,
-    dest: Path,
-    version_id: str | None = None,
-    expected_bytes: int | None = None,
-    expected_sha256_hex: str | None = None,
-) -> dict[str, object]:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "aws",
-        "s3api",
-        "get-object",
-        "--bucket",
-        bucket,
-        "--key",
-        key,
-        "--checksum-mode",
-        "ENABLED",
-    ]
-    if version_id is not None:
-        cmd.extend(["--version-id", version_id])
-    cmd.extend([str(dest), "--output", "json"])
-
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"aws s3api get-object failed for {key} (version_id={version_id!r}): {err}")
-
-    resp = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    got_vid = str(resp.get("VersionId") or "").strip()
-    if not got_vid:
-        raise ValueError(f"S3 get-object response for {key} missing VersionId")
-    if version_id is not None and got_vid != version_id:
-        raise ValueError(f"S3 VersionId mismatch for {key}: got {got_vid!r}, expected {version_id!r}")
-
-    if expected_bytes is not None:
-        content_len = resp.get("ContentLength")
-        if content_len is not None and int(content_len) != expected_bytes:
-            raise ValueError(
-                f"S3 ContentLength mismatch for {key}: got {content_len!r}, expected {expected_bytes}"
-            )
-
-    if expected_sha256_hex is not None and resp.get("ChecksumSHA256"):
-        got_chk = str(resp["ChecksumSHA256"])
-        expected_b64 = base64.b64encode(bytes.fromhex(expected_sha256_hex)).decode("ascii")
-        # Single-PUT objects carry exact full-object SHA-256; multipart COMPOSITE carries "<b64>-<parts>".
-        if "-" not in got_chk and got_chk != expected_b64:
-            raise ValueError(
-                f"S3 ChecksumSHA256 mismatch for {key}: got {got_chk!r}, expected {expected_b64!r}"
-            )
-    return resp
 
 
 def _extract_db_from_artifact(
@@ -172,6 +105,118 @@ def _extract_db_from_artifact(
     return dest_db
 
 
+def download_snapshot_set(
+    pvc_name: str,
+    set_prefix: str,
+    scratch_set_dir: Path,
+    *,
+    manifest_version_id: str | None = None,
+    expected_relpath: str | None = None,
+    allow_partial: bool = False,
+    require_version_id: bool = True,
+    endpoint_url: str | None = None,
+    region: str | None = None,
+    max_bandwidth: str = "20MB/s",
+) -> dict[str, object]:
+    """Download manifest.json and pinned-VersionId snapshot artifacts into scratch_set_dir."""
+    scratch_set_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(scratch_set_dir, 0o700)
+
+    s3_bucket, s3_set_key_prefix = parse_s3_uri(set_prefix)
+    eff_region = region or os.environ.get("AWS_DEFAULT_REGION") or os.environ.get("AWS_REGION") or "eu-north-1"
+    s3 = S3Client(
+        bucket=s3_bucket,
+        region=eff_region,
+        endpoint_url=endpoint_url,
+        max_bandwidth=max_bandwidth,
+    )
+    try:
+        manifest_dest = scratch_set_dir / "manifest.json"
+        manifest_key = join_key(s3_set_key_prefix, "manifest.json")
+        m_resp = s3.get_object_to_file(
+            key=manifest_key,
+            dest=manifest_dest,
+            version_id=manifest_version_id,
+        )
+        resolved_manifest_vid = str(m_resp.get("VersionId") or "").strip() or None
+
+        manifest = json.loads(manifest_dest.read_text(encoding="utf-8"))
+        allowed_statuses = ("succeeded", "partial") if allow_partial else ("succeeded",)
+        if manifest.get("status") not in allowed_statuses:
+            raise ValueError(f"Refusing to download incomplete/failed backup set status={manifest.get('status')!r}")
+
+        pvc_rec = manifest.get("pvcs", {}).get(pvc_name)
+        if not pvc_rec or pvc_rec.get("status") != "ok" or "snapshot" not in pvc_rec:
+            raise ValueError(f"No verified snapshot recorded for PVC {pvc_name!r} in manifest")
+
+        snap = pvc_rec["snapshot"]
+        staged_relpath = str(snap["staged_relpath"])
+        _validate_staged_relpath(staged_relpath, pvc_name=pvc_name, local_set_dir=None)
+        if expected_relpath is not None and staged_relpath != expected_relpath:
+            raise ValueError(f"Manifest staged_relpath {staged_relpath!r} != {expected_relpath!r}")
+
+        expected_sha256 = str(snap["sha256"])
+        expected_bytes = int(snap["bytes"])
+        raw_vid = snap.get("s3_version_id")
+        expected_version_id = str(raw_vid).strip() if isinstance(raw_vid, str) else ""
+        if require_version_id and not expected_version_id:
+            raise ValueError(f"Snapshot for {pvc_name!r} missing required s3_version_id in manifest")
+
+        expected_key = join_key(s3_set_key_prefix, staged_relpath)
+        snap_s3_key = snap.get("s3_key")
+        if snap_s3_key is not None and str(snap_s3_key) != expected_key:
+            raise ValueError(
+                f"Manifest s3_key {snap_s3_key!r} does not match expected set path {expected_key!r}"
+            )
+
+        dest = _ensure_within_dir(scratch_set_dir, staged_relpath)
+        s3.get_object_to_file(
+            key=expected_key,
+            dest=dest,
+            version_id=expected_version_id or None,
+            expected_bytes=expected_bytes,
+            expected_sha256_hex=expected_sha256,
+        )
+        actual_sha256, actual_bytes = sha256_file(dest)
+        if actual_bytes != expected_bytes or actual_sha256 != expected_sha256:
+            raise ValueError(
+                f"Downloaded snapshot verification failed for {staged_relpath!r}: "
+                f"got {actual_sha256}/{actual_bytes}, expected {expected_sha256}/{expected_bytes}"
+            )
+
+        for comp in snap.get("companions", []):
+            comp_rel = str(comp["staged_relpath"])
+            _validate_staged_relpath(comp_rel, pvc_name=pvc_name, local_set_dir=None)
+            comp_vid = str(comp.get("s3_version_id") or "").strip()
+            if require_version_id and not comp_vid:
+                raise ValueError(f"Companion {comp_rel!r} missing required s3_version_id in manifest")
+            comp_key = join_key(s3_set_key_prefix, comp_rel)
+            if comp.get("s3_key") is not None and str(comp["s3_key"]) != comp_key:
+                raise ValueError(f"Companion s3_key {comp['s3_key']!r} != {comp_key!r}")
+            comp_dest = _ensure_within_dir(scratch_set_dir, comp_rel)
+            s3.get_object_to_file(
+                key=comp_key,
+                dest=comp_dest,
+                version_id=comp_vid or None,
+                expected_bytes=int(comp["bytes"]),
+                expected_sha256_hex=str(comp["sha256"]),
+            )
+
+        return {
+            "pvc": pvc_name,
+            "run_id": manifest.get("run_id"),
+            "scratch_set_dir": str(scratch_set_dir),
+            "manifest_version_id": resolved_manifest_vid,
+            "s3_key": expected_key,
+            "s3_version_id": expected_version_id or None,
+            "staged_relpath": staged_relpath,
+            "bytes": actual_bytes,
+            "sha256": actual_sha256,
+        }
+    finally:
+        s3.close()
+
+
 def verify_isolated_restore(
     pvc_name: str,
     scratch_dir: Path,
@@ -181,6 +226,9 @@ def verify_isolated_restore(
     allow_partial: bool = False,
     manifest_version_id: str | None = None,
     require_version_id: bool = True,
+    endpoint_url: str | None = None,
+    region: str | None = None,
+    max_bandwidth: str = "20MB/s",
 ) -> dict[str, object]:
     """Download and verify one snapshot into private scratch_dir without deleting it."""
     if (set_prefix is None) == (local_set_dir is None):
@@ -189,24 +237,32 @@ def verify_isolated_restore(
     scratch_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(scratch_dir, 0o700)
 
-    manifest_dest = scratch_dir / "manifest.json"
     resolved_manifest_vid: str | None = manifest_version_id
-    s3_bucket: str | None = None
     s3_set_key_prefix: str | None = None
+    effective_local_dir: Path
 
     if local_set_dir is not None:
-        _fetch_local_file("manifest.json", manifest_dest, local_set_dir)
+        effective_local_dir = local_set_dir
     else:
         assert set_prefix is not None
-        s3_bucket, s3_set_key_prefix = _parse_s3_uri(set_prefix)
-        manifest_key = f"{s3_set_key_prefix}/manifest.json" if s3_set_key_prefix else "manifest.json"
-        m_resp = _fetch_s3_object(
-            bucket=s3_bucket,
-            key=manifest_key,
-            dest=manifest_dest,
-            version_id=manifest_version_id,
+        _bucket, s3_set_key_prefix = parse_s3_uri(set_prefix)
+        downloaded_set_dir = scratch_dir / "set"
+        dl_info = download_snapshot_set(
+            pvc_name=pvc_name,
+            set_prefix=set_prefix,
+            scratch_set_dir=downloaded_set_dir,
+            manifest_version_id=manifest_version_id,
+            allow_partial=allow_partial,
+            require_version_id=require_version_id,
+            endpoint_url=endpoint_url,
+            region=region,
+            max_bandwidth=max_bandwidth,
         )
-        resolved_manifest_vid = str(m_resp.get("VersionId") or "").strip() or None
+        resolved_manifest_vid = str(dl_info.get("manifest_version_id") or "").strip() or None
+        effective_local_dir = downloaded_set_dir
+
+    manifest_dest = scratch_dir / "manifest.json"
+    _fetch_local_file("manifest.json", manifest_dest, effective_local_dir)
 
     manifest = json.loads(manifest_dest.read_text(encoding="utf-8"))
     allowed_statuses = ("succeeded", "partial") if allow_partial else ("succeeded",)
@@ -219,7 +275,7 @@ def verify_isolated_restore(
 
     snap = pvc_rec["snapshot"]
     staged_relpath = snap["staged_relpath"]
-    _validate_staged_relpath(staged_relpath, pvc_name=pvc_name, local_set_dir=local_set_dir)
+    _validate_staged_relpath(staged_relpath, pvc_name=pvc_name, local_set_dir=effective_local_dir)
     expected_sha256 = str(snap["sha256"])
     expected_bytes = int(snap["bytes"])
     strategy = str(pvc_rec["strategy"])
@@ -230,9 +286,8 @@ def verify_isolated_restore(
         raise ValueError(f"Snapshot for {pvc_name!r} missing required s3_version_id in manifest")
 
     snap_s3_key = snap.get("s3_key")
-    if s3_bucket is not None:
-        assert s3_set_key_prefix is not None
-        expected_key = f"{s3_set_key_prefix}/{staged_relpath}" if s3_set_key_prefix else staged_relpath
+    if s3_set_key_prefix is not None:
+        expected_key = join_key(s3_set_key_prefix, str(staged_relpath))
         if snap_s3_key is not None and str(snap_s3_key) != expected_key:
             raise ValueError(
                 f"Manifest s3_key {snap_s3_key!r} does not match expected set path {expected_key!r}"
@@ -242,18 +297,7 @@ def verify_isolated_restore(
         raise ValueError(f"Manifest s3_key {snap_s3_key!r} does not match staged_relpath {staged_relpath!r}")
 
     downloaded = _ensure_within_dir(scratch_dir / "downloaded", Path(staged_relpath).name)
-    if local_set_dir is not None:
-        _fetch_local_file(staged_relpath, downloaded, local_set_dir)
-    else:
-        assert s3_bucket is not None and snap_s3_key is not None
-        _fetch_s3_object(
-            bucket=s3_bucket,
-            key=str(snap_s3_key),
-            dest=downloaded,
-            version_id=expected_version_id or None,
-            expected_bytes=expected_bytes,
-            expected_sha256_hex=expected_sha256,
-        )
+    _fetch_local_file(staged_relpath, downloaded, effective_local_dir)
 
     actual_sha256, actual_bytes = sha256_file(downloaded)
     if actual_bytes != expected_bytes:
@@ -281,7 +325,7 @@ def verify_isolated_restore(
             f"Restored table counts differ from manifest: restored={restored_check['tables']} manifest={manifest_ver['tables']}"
         )
 
-    report = {
+    report: dict[str, object] = {
         "pvc": pvc_name,
         "run_id": manifest.get("run_id"),
         "scratch_dir": str(scratch_dir),
@@ -317,6 +361,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-set-dir", type=Path, default=None, help="Local dated set directory for offline tests")
     parser.add_argument("--db-member", default=None, help="Override DB member path inside tar/zip archive")
     parser.add_argument("--manifest-version-id", default=None, help="Optional pinned S3 VersionId for manifest.json")
+    parser.add_argument("--expected-relpath", default=None, help="Optional manifest staged_relpath assertion")
+    parser.add_argument(
+        "--download-only",
+        action="store_true",
+        help="Download manifest and pinned-VersionId snapshot into --scratch-dir without SQLite verification.",
+    )
     parser.add_argument(
         "--allow-partial",
         action="store_true",
@@ -327,7 +377,28 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow local offline verification of manifests lacking s3_version_id.",
     )
+    parser.add_argument("--endpoint-url", default=os.environ.get("AWS_ENDPOINT_URL_S3", ""))
+    parser.add_argument("--region", default="")
+    parser.add_argument("--max-bandwidth", default=os.environ.get("S3_MAX_BANDWIDTH", "20MB/s"))
     args = parser.parse_args(argv)
+
+    if args.download_only:
+        if not args.set_prefix:
+            raise ValueError("--download-only requires --set-prefix")
+        info = download_snapshot_set(
+            pvc_name=args.pvc,
+            set_prefix=args.set_prefix,
+            scratch_set_dir=args.scratch_dir,
+            manifest_version_id=args.manifest_version_id or None,
+            expected_relpath=args.expected_relpath or None,
+            allow_partial=args.allow_partial,
+            require_version_id=not args.no_require_version_id,
+            endpoint_url=args.endpoint_url or None,
+            region=args.region or None,
+            max_bandwidth=args.max_bandwidth,
+        )
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return 0
 
     report = verify_isolated_restore(
         pvc_name=args.pvc,
@@ -336,8 +407,11 @@ def main(argv: list[str] | None = None) -> int:
         local_set_dir=args.local_set_dir,
         db_member_override=args.db_member,
         allow_partial=args.allow_partial,
-        manifest_version_id=args.manifest_version_id,
+        manifest_version_id=args.manifest_version_id or None,
         require_version_id=not args.no_require_version_id,
+        endpoint_url=args.endpoint_url or None,
+        region=args.region or None,
+        max_bandwidth=args.max_bandwidth,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0

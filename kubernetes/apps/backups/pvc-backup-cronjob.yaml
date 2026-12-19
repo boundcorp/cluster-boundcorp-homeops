@@ -133,17 +133,29 @@ spec:
                   readOnly: true
           containers:
             - name: upload
-              image: amazon/aws-cli:2.37.8@sha256:420ab345e847291b541b45d989535f55bcff957c27fa1100fae4aa233e86398c
+              image: public.ecr.aws/lambda/python:3.12@sha256:9935ca3dbb043ffd9655914870cb24ee6700649cb69782761c630a5c4d490eb6
               envFrom:
                 - secretRef:
                     name: pvc-backup-s3
               env:
                 - name: TMPDIR
                   value: /tmp
+                - name: HOME
+                  value: /tmp
                 - name: AWS_DEFAULT_REGION
                   value: eu-north-1
+                - name: AWS_MAX_ATTEMPTS
+                  value: "5"
                 - name: S3_BUCKET
                   value: s3://boundcorp-backups-eu-north-1/homeops-backup-nfs
+                - name: S3_HEAD_CONCURRENCY
+                  value: "8"
+                - name: S3_UPLOAD_CONCURRENCY
+                  value: "2"
+                - name: S3_MAX_BANDWIDTH
+                  value: "20MB/s"
+                - name: S3_DEADLINE_SECONDS
+                  value: "3300"
                 - name: PVCS_ROOT
                   value: /pvcs
                 - name: STAGING_DIR

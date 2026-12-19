@@ -1,18 +1,21 @@
-"""Tests for offline-verified HomeOps PVC/SQLite backup, conditional S3 uploads, and isolated restore checks.
+"""Tests for offline-verified HomeOps PVC/SQLite backup, persistent boto3/botocore
+conditional S3 uploads, exact VersionId restores, >64MiB COMPOSITE multipart,
+vec0 compatibility, and actual count-scaled pinned-container overhead/bounds.
 
-Run with: python3 -m unittest discover -s tests -v
+Run with: python3 -m unittest discover -s tests -p 'test_pvc_backup.py' -v
 """
 from __future__ import annotations
 
 import base64
-import fnmatch
 import hashlib
+import http.server
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socketserver
 import sqlite3
 import stat
 import struct
@@ -23,12 +26,27 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+import urllib.parse
+import xml.etree.ElementTree as ET
 import zipfile
 
 try:
     import yaml
 except ImportError:
     yaml = None
+
+try:
+    import boto3
+    from botocore.exceptions import ParamValidationError
+    from botocore.response import StreamingBody
+    from botocore.stub import ANY, Stubber
+except ImportError:
+    boto3 = None
+    ParamValidationError = None
+    StreamingBody = None
+    ANY = None
+    Stubber = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "kubernetes/apps/backups/scripts"
@@ -37,6 +55,39 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import pvc_backup  # noqa: E402
 import restore_verify  # noqa: E402
 import s3_upload  # noqa: E402
+
+PINNED_SDK_IMAGE = (
+    "public.ecr.aws/lambda/python:3.12@sha256:9935ca3dbb043ffd9655914870cb24ee6700649cb69782761c630a5c4d490eb6"
+)
+PINNED_FRIGATE_IMAGE = (
+    "ghcr.io/blakeblackshear/frigate:0.18.2@sha256:fd60f99ffd4eb6c42360ed4e14953e270586f239309ab3983e55b2e97ffac09a"
+)
+
+# Observed read-only aggregate file counts across 17 live HomeOps mounts (2026-12-19):
+# syncthing=17, birdweather=779, esphome=6119, frigate=4, home-assistant=2658,
+# mosquitto=1, recipes-media=23, recipes-static=6868, speakr-instance=0,
+# speakr-uploads=16, zwave-js-ui=5533, filebrowser=1, radarr=629, sabnzbd=15,
+# sonarr=1106, grafana=551, jellyfin=30244 => total 54,564 files.
+# satisfactory-saved & satisfactory-backups had no running pod in games namespace.
+OBSERVED_LIVE_FILE_COUNTS: dict[str, int] = {
+    "birdweather-media": 779,
+    "esphome-config": 6119,
+    "filebrowser-config": 1,
+    "frigate-config": 4,
+    "grafana": 551,
+    "home-assistant-config": 2658,
+    "jellyfin-config": 30244,
+    "mosquitto-config": 1,
+    "radarr-config": 629,
+    "recipes-media": 23,
+    "recipes-static": 6868,
+    "sabnzbd-config": 15,
+    "sonarr-config": 1106,
+    "speakr-instance": 0,
+    "speakr-uploads": 16,
+    "syncthing-config": 17,
+    "zwave-js-ui-config": 5533,
+}
 
 
 def _has_vec0_runtime() -> bool:
@@ -154,249 +205,421 @@ def _build_zip(zip_path: Path, members: dict[str, bytes]) -> None:
             zf.writestr(name, data)
 
 
-def _install_mock_aws(fake_bin: Path) -> Path:
-    """Install stateful versioned S3 mock supporting s3api conditional ops & lifecycle simulation."""
-    mock_aws = fake_bin / "aws"
-    mock_aws.write_text(
-        """#!/usr/bin/env python3
-import base64, hashlib, json, os, sys
-from pathlib import Path
+class MockVersionedS3State:
+    """Thread-safe in-memory versioned S3 backend with lifecycle & checksum simulation."""
 
-state_dir = Path(os.environ["MOCK_S3_STATE"])
-blobs_dir = state_dir / "blobs"
-blobs_dir.mkdir(parents=True, exist_ok=True)
-index_path = state_dir / "versions.json"
-uploads_path = state_dir / "mpu.json"
-log_path = Path(os.environ["MOCK_AWS_LOG"])
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.buckets: dict[str, dict[str, list[dict[str, object]]]] = {}
+        self.uploads: dict[str, dict[str, object]] = {}
+        self.head_calls: list[str] = []
+        self.put_calls: list[str] = []
+        self.get_calls: list[str] = []
+        self.delete_calls: list[str] = []
+        self.completed_uploads: list[str] = []
+        self.last_complete_headers: dict[str, dict[str, str]] = {}
+        self.fail_head_substr: str = ""
+        self.fail_put_substr: str = ""
+        self.race_409_substr: str = ""
+        self.inject_race_on_key: dict[str, bytes] = {}
+        self.early_close_412_keys: set[str] = set()
+        self.omit_checksum_header_for: set[str] = set()
+        self.composite_checksum_for: set[str] = set()
+        self.transient_503_once: list[tuple[str, str]] = []  # (METHOD, key)
+        self.wrong_get_version_id: str = ""
+        self.corrupt_get_data_for: set[str] = set()
 
-args = sys.argv[1:]
-with log_path.open("a") as fh:
-    fh.write(" ".join(args) + "\\n")
+    def bucket_map(self, bucket: str) -> dict[str, list[dict[str, object]]]:
+        return self.buckets.setdefault(bucket, {})
 
-if "--delete" in args or (len(args) >= 2 and args[0] == "s3api" and args[1] in ("delete-object", "delete-objects", "abort-multipart-upload")):
-    sys.stderr.write(f"FORBIDDEN delete/abort command: {args}\\n")
-    sys.exit(99)
-
-def load_json(p, default):
-    return json.loads(p.read_text()) if p.is_file() else default
-
-def save_json(p, obj):
-    p.write_text(json.dumps(obj, indent=2, sort_keys=True))
-
-def parse_flags(rest):
-    flags = {}
-    pos = []
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok.startswith("--"):
-            key = tok[2:]
-            if i + 1 < len(rest) and not rest[i + 1].startswith("--"):
-                flags[key] = rest[i + 1]
-                i += 2
-            else:
-                flags[key] = True
-                i += 1
-        else:
-            pos.append(tok)
-            i += 1
-    return flags, pos
-
-if args[:1] != ["s3api"]:
-    sys.stderr.write(f"Unsupported non-s3api command: {args}\\n")
-    sys.exit(2)
-
-op = args[1]
-flags, pos = parse_flags(args[2:])
-bucket = flags.get("bucket", "")
-key = flags.get("key", "")
-db = load_json(index_path, {})
-mpus = load_json(uploads_path, {})
-bucket_map = db.setdefault(bucket, {})
-
-def fail_match(env_var):
-    sub = os.environ.get(env_var, "")
-    return bool(sub and sub in key)
-
-if op == "head-object":
-    if fail_match("FAIL_HEAD_SUBSTR"):
-        sys.stderr.write(f"simulated head-object error for {key}\\n")
-        sys.exit(1)
-    versions = bucket_map.get(key, [])
-    if not versions:
-        sys.stderr.write("An error occurred (404) when calling the HeadObject operation: Not Found\\n")
-        sys.exit(254)
-    vid = flags.get("version-id")
-    entry = next((v for v in versions if v["VersionId"] == vid), None) if vid else versions[-1]
-    if entry is None:
-        sys.stderr.write("An error occurred (404) when calling the HeadObject operation: Not Found\\n")
-        sys.exit(254)
-    out = {
-        "VersionId": entry["VersionId"],
-        "ETag": f'"{entry["ETag"]}"',
-        "ContentLength": entry["ContentLength"],
-    }
-    if flags.get("checksum-mode") == "ENABLED" and "ChecksumSHA256" in entry:
-        out["ChecksumSHA256"] = entry["ChecksumSHA256"]
-    print(json.dumps(out))
-
-elif op == "put-object":
-    if fail_match("FAIL_PUT_SUBSTR"):
-        sys.stderr.write(f"simulated put-object error for {key}\\n")
-        sys.exit(1)
-    if fail_match("RACE_409_SUBSTR"):
-        sys.stderr.write("An error occurred (ConditionalRequestConflict) when calling the PutObject operation: 409\\n")
-        sys.exit(254)
-    body_path = Path(flags["body"])
-    data = body_path.read_bytes()
-    actual_b64 = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
-    if flags.get("checksum-algorithm") == "SHA256" and flags.get("checksum-sha256") != actual_b64:
-        sys.stderr.write("An error occurred (BadDigest) when calling the PutObject operation: ChecksumSHA256 mismatch\\n")
-        sys.exit(254)
-
-    versions = bucket_map.get(key, [])
-    if flags.get("if-none-match") == "*" and versions:
-        sys.stderr.write("An error occurred (PreconditionFailed) when calling the PutObject operation: 412\\n")
-        sys.exit(254)
-    if "if-match" in flags:
-        if not versions or versions[-1]["ETag"] != str(flags["if-match"]).strip('"'):
-            sys.stderr.write("An error occurred (PreconditionFailed) when calling the PutObject operation: 412\\n")
-            sys.exit(254)
-
-    vid = f"v{len(versions) + 1}-{hashlib.sha256((key + str(len(versions))).encode()).hexdigest()[:8]}"
-    etag = hashlib.md5(data).hexdigest()
-    blob_file = blobs_dir / f"{hashlib.sha256(key.encode()).hexdigest()}_{vid}.bin"
-    blob_file.write_bytes(data)
-    for v in versions:
-        v["IsLatest"] = False
-    versions.append({
-        "VersionId": vid,
-        "ETag": etag,
-        "ContentLength": len(data),
-        "ChecksumSHA256": actual_b64,
-        "IsLatest": True,
-        "BlobFile": blob_file.name,
-    })
-    bucket_map[key] = versions
-    save_json(index_path, db)
-    print(json.dumps({"VersionId": vid, "ETag": f'"{etag}"', "ChecksumSHA256": actual_b64}))
-
-elif op == "create-multipart-upload":
-    uid = f"mpu-{len(mpus) + 1}"
-    mpus[uid] = {"bucket": bucket, "key": key, "parts": {}}
-    save_json(uploads_path, mpus)
-    print(json.dumps({"UploadId": uid}))
-
-elif op == "upload-part":
-    uid = flags["upload-id"]
-    pnum = str(flags["part-number"])
-    data = Path(flags["body"]).read_bytes()
-    actual_b64 = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
-    if flags.get("checksum-algorithm") == "SHA256" and flags.get("checksum-sha256") != actual_b64:
-        sys.stderr.write("An error occurred (BadDigest) when calling the UploadPart operation\\n")
-        sys.exit(254)
-    pfile = blobs_dir / f"{uid}_part_{pnum}.bin"
-    pfile.write_bytes(data)
-    etag = hashlib.md5(data).hexdigest()
-    mpus[uid]["parts"][pnum] = {"BlobFile": pfile.name, "ETag": etag, "ChecksumSHA256": actual_b64}
-    save_json(uploads_path, mpus)
-    print(json.dumps({"ETag": f'"{etag}"', "ChecksumSHA256": actual_b64}))
-
-elif op == "complete-multipart-upload":
-    uid = flags["upload-id"]
-    versions = bucket_map.get(key, [])
-    if flags.get("if-none-match") == "*" and versions:
-        sys.stderr.write("An error occurred (PreconditionFailed) when calling the CompleteMultipartUpload operation: 412\\n")
-        sys.exit(254)
-    mpu_req = json.loads(flags["multipart-upload"])
-    parts = sorted(mpu_req["Parts"], key=lambda p: p["PartNumber"])
-    combined = bytearray()
-    raw_digests = bytearray()
-    for p in parts:
-        rec = mpus[uid]["parts"][str(p["PartNumber"])]
-        pdata = (blobs_dir / rec["BlobFile"]).read_bytes()
-        combined.extend(pdata)
-        raw_digests.extend(base64.b64decode(rec["ChecksumSHA256"]))
-    if "mpu-object-size" in flags and int(flags["mpu-object-size"]) != len(combined):
-        sys.stderr.write("An error occurred (InvalidRequest) when calling CompleteMultipartUpload: size mismatch\\n")
-        sys.exit(254)
-    comp_b64 = base64.b64encode(hashlib.sha256(bytes(raw_digests)).digest()).decode("ascii")
-    if "checksum-sha256" in flags and flags["checksum-sha256"] != comp_b64:
-        sys.stderr.write("An error occurred (BadDigest) when calling CompleteMultipartUpload: composite checksum mismatch\\n")
-        sys.exit(254)
-    vid = f"v{len(versions) + 1}-mpu{len(parts)}"
-    etag = f"{hashlib.md5(bytes(combined)).hexdigest()}-{len(parts)}"
-    blob_file = blobs_dir / f"{hashlib.sha256(key.encode()).hexdigest()}_{vid}.bin"
-    blob_file.write_bytes(bytes(combined))
-    for v in versions:
-        v["IsLatest"] = False
-    chk_full = f"{comp_b64}-{len(parts)}"
-    versions.append({
-        "VersionId": vid,
-        "ETag": etag,
-        "ContentLength": len(combined),
-        "ChecksumSHA256": chk_full,
-        "IsLatest": True,
-        "BlobFile": blob_file.name,
-    })
-    bucket_map[key] = versions
-    save_json(index_path, db)
-    print(json.dumps({"VersionId": vid, "ETag": f'"{etag}"', "ChecksumSHA256": chk_full}))
-
-elif op == "get-object":
-    outfile = Path(pos[0])
-    versions = bucket_map.get(key, [])
-    if not versions:
-        sys.stderr.write("An error occurred (NoSuchKey) when calling the GetObject operation\\n")
-        sys.exit(254)
-    vid = flags.get("version-id")
-    entry = next((v for v in versions if v["VersionId"] == vid), None) if vid else versions[-1]
-    if entry is None:
-        sys.stderr.write("An error occurred (NoSuchVersion) when calling the GetObject operation\\n")
-        sys.exit(254)
-    data = (blobs_dir / entry["BlobFile"]).read_bytes()
-    outfile.parent.mkdir(parents=True, exist_ok=True)
-    outfile.write_bytes(data)
-    returned_vid = os.environ.get("MOCK_GET_WRONG_VID") or entry["VersionId"]
-    out = {
-        "VersionId": returned_vid,
-        "ETag": f'"{entry["ETag"]}"',
-        "ContentLength": entry["ContentLength"],
-    }
-    if flags.get("checksum-mode") == "ENABLED" and "ChecksumSHA256" in entry:
-        out["ChecksumSHA256"] = entry["ChecksumSHA256"]
-    print(json.dumps(out))
-
-else:
-    sys.stderr.write(f"Unsupported s3api op: {op}\\n")
-    sys.exit(2)
-""",
-        encoding="utf-8",
-    )
-    mock_aws.chmod(0o755)
-    return mock_aws
+    def expire_noncurrent_versions_30d(self) -> int:
+        """Simulate S3 lifecycle rule `retain-noncurrent-backups-30-days`."""
+        removed = 0
+        with self.lock:
+            for bmap in self.buckets.values():
+                for key, versions in bmap.items():
+                    kept = [v for v in versions if v.get("IsLatest")]
+                    removed += len(versions) - len(kept)
+                    bmap[key] = kept
+        return removed
 
 
-def _expire_noncurrent_versions_30d(state_dir: Path) -> int:
-    """Simulate S3 lifecycle rule `retain-noncurrent-backups-30-days` (NoncurrentVersionExpiration: 30)."""
-    index_path = state_dir / "versions.json"
-    blobs_dir = state_dir / "blobs"
-    db = json.loads(index_path.read_text())
-    removed = 0
-    for bucket_map in db.values():
-        for key, versions in bucket_map.items():
-            kept = []
-            for v in versions:
-                if v.get("IsLatest"):
-                    kept.append(v)
-                else:
-                    bf = blobs_dir / v["BlobFile"]
-                    if bf.is_file():
-                        bf.unlink()
-                    removed += 1
-            bucket_map[key] = kept
-    index_path.write_text(json.dumps(db, indent=2, sort_keys=True))
-    return removed
+class _MockVersionedS3Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    state: MockVersionedS3State
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _parse(self) -> tuple[str, str, dict[str, list[str]]]:
+        parsed = urllib.parse.urlsplit(self.path)
+        qp = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        parts = [urllib.parse.unquote(p) for p in parsed.path.lstrip("/").split("/", 1)]
+        bucket = parts[0] if parts else ""
+        key = parts[1] if len(parts) > 1 else ""
+        return bucket, key, qp
+
+    def _send(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None, *, head_only: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if body and not head_only and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_s3_error(self, status: int, code: str, message: str, *, close: bool = False) -> None:
+        root = ET.Element("Error")
+        ET.SubElement(root, "Code").text = code
+        ET.SubElement(root, "Message").text = message
+        hdrs = {"Content-Type": "application/xml"}
+        if close:
+            hdrs["Connection"] = "close"
+        self._send(status, ET.tostring(root, encoding="utf-8"), hdrs)
+
+    def _read_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _consume_transient_503(self, method: str, key: str) -> bool:
+        with self.state.lock:
+            target = (method, key)
+            if target in self.state.transient_503_once:
+                self.state.transient_503_once.remove(target)
+                return True
+        return False
+
+    def _put_version_locked(
+        self,
+        bucket: str,
+        key: str,
+        data: bytes,
+        *,
+        checksum_sha256: str,
+        checksum_type: str,
+        etag: str | None = None,
+        vid_tag: str = "",
+    ) -> dict[str, object]:
+        bmap = self.state.bucket_map(bucket)
+        versions = bmap.setdefault(key, [])
+        for v in versions:
+            v["IsLatest"] = False
+        suffix = vid_tag or hashlib.sha256((key + str(len(versions))).encode()).hexdigest()[:8]
+        vid = f"v{len(versions) + 1}-{suffix}"
+        eff_etag = etag or hashlib.md5(data).hexdigest()
+        entry = {
+            "VersionId": vid,
+            "ETag": eff_etag,
+            "ContentLength": len(data),
+            "ChecksumSHA256": checksum_sha256,
+            "ChecksumType": checksum_type,
+            "IsLatest": True,
+            "Data": data,
+        }
+        versions.append(entry)
+        return entry
+
+    def handle_expect_100(self) -> bool:
+        if self.command == "PUT":
+            bucket, key, qp = self._parse()
+            if "uploadId" not in qp and self.headers.get("if-none-match") == "*":
+                with self.state.lock:
+                    if key in self.state.early_close_412_keys:
+                        if key in self.state.inject_race_on_key:
+                            rdata = self.state.inject_race_on_key.pop(key)
+                            self._put_version_locked(
+                                bucket,
+                                key,
+                                rdata,
+                                checksum_sha256=base64.b64encode(hashlib.sha256(rdata).digest()).decode("ascii"),
+                                checksum_type="FULL_OBJECT",
+                            )
+                        if self.state.bucket_map(bucket).get(key):
+                            self._send_s3_error(412, "PreconditionFailed", "Early 100-continue 412", close=True)
+                            self.close_connection = True
+                            return False
+        return super().handle_expect_100()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        bucket, key, qp = self._parse()
+        if self._consume_transient_503("HEAD", key):
+            self._send_s3_error(503, "SlowDown", "Transient test 503")
+            return
+        with self.state.lock:
+            self.state.head_calls.append(key)
+            if self.state.fail_head_substr and self.state.fail_head_substr in key:
+                self._send_s3_error(500, "InternalError", f"Simulated head error for {key}")
+                return
+            versions = self.state.bucket_map(bucket).get(key, [])
+            if not versions:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            vid = qp.get("versionId", [None])[0]
+            entry = next((v for v in versions if v["VersionId"] == vid), None) if vid else versions[-1]
+            if entry is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(entry["ContentLength"]))
+            self.send_header("ETag", f'"{entry["ETag"]}"')
+            self.send_header("x-amz-version-id", str(entry["VersionId"]))
+            if self.headers.get("x-amz-checksum-mode") == "ENABLED" and key not in self.state.omit_checksum_header_for:
+                csum = entry.get("ChecksumSHA256")
+                if csum:
+                    if key in self.state.composite_checksum_for or entry.get("ChecksumType") == "COMPOSITE":
+                        csum_str = str(csum)
+                        self.send_header("x-amz-checksum-sha256", csum_str if "-" in csum_str else f"{csum_str}-2")
+                        self.send_header("x-amz-checksum-type", "COMPOSITE")
+                    else:
+                        self.send_header("x-amz-checksum-sha256", str(csum))
+                        self.send_header("x-amz-checksum-type", str(entry.get("ChecksumType", "FULL_OBJECT")))
+            self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        bucket, key, qp = self._parse()
+        if self._consume_transient_503("GET", key):
+            self._send_s3_error(503, "SlowDown", "Transient GET 503")
+            return
+        with self.state.lock:
+            self.state.get_calls.append(key)
+            versions = self.state.bucket_map(bucket).get(key, [])
+            if not versions:
+                self._send_s3_error(404, "NoSuchKey", "Missing key")
+                return
+            vid = qp.get("versionId", [None])[0]
+            entry = next((v for v in versions if v["VersionId"] == vid), None) if vid else versions[-1]
+            if entry is None:
+                self._send_s3_error(404, "NoSuchVersion", "Missing version")
+                return
+            data = bytes(entry["Data"])  # type: ignore[arg-type]
+            if key in self.state.corrupt_get_data_for:
+                data = b"CORRUPTED_GET_BYTES"
+            returned_vid = self.state.wrong_get_version_id or str(entry["VersionId"])
+            hdrs = {
+                "ETag": f'"{entry["ETag"]}"',
+                "x-amz-version-id": returned_vid,
+            }
+            if self.headers.get("x-amz-checksum-mode") == "ENABLED" and entry.get("ChecksumSHA256"):
+                hdrs["x-amz-checksum-sha256"] = str(entry["ChecksumSHA256"])
+                hdrs["x-amz-checksum-type"] = str(entry.get("ChecksumType", "FULL_OBJECT"))
+        self._send(200, data, hdrs)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        bucket, key, qp = self._parse()
+        body = self._read_body()
+        if self._consume_transient_503("PUT", key):
+            self._send_s3_error(503, "SlowDown", "Transient PUT 503")
+            return
+        if "uploadId" in qp and "partNumber" in qp:
+            uid = qp["uploadId"][0]
+            pnum = int(qp["partNumber"][0])
+            part_raw = hashlib.sha256(body).digest()
+            part_b64 = base64.b64encode(part_raw).decode("ascii")
+            want_csum = self.headers.get("x-amz-checksum-sha256")
+            if want_csum and want_csum != part_b64:
+                self._send_s3_error(400, "BadDigest", "Part ChecksumMismatch")
+                return
+            etag = hashlib.md5(body).hexdigest()
+            with self.state.lock:
+                up = self.state.uploads.get(uid)
+                if up is None:
+                    self._send_s3_error(404, "NoSuchUpload", "Missing upload")
+                    return
+                up["parts"][pnum] = {  # type: ignore[index]
+                    "data": body,
+                    "etag": etag,
+                    "checksum": part_b64,
+                    "raw_sha256": part_raw,
+                }
+            self._send(200, b"", {"ETag": f'"{etag}"', "x-amz-checksum-sha256": part_b64})
+            return
+
+        with self.state.lock:
+            if self.state.fail_put_substr and self.state.fail_put_substr in key:
+                self._send_s3_error(500, "InternalError", f"Simulated put error for {key}")
+                return
+            if self.state.race_409_substr and self.state.race_409_substr in key:
+                self._send_s3_error(409, "ConditionalRequestConflict", "Simulated 409 conflict")
+                return
+
+        want_csum = self.headers.get("x-amz-checksum-sha256")
+        got_b64 = base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+        if want_csum and want_csum != got_b64:
+            self._send_s3_error(400, "BadDigest", "Put ChecksumMismatch")
+            return
+
+        with self.state.lock:
+            if key in self.state.inject_race_on_key:
+                rdata = self.state.inject_race_on_key.pop(key)
+                self._put_version_locked(
+                    bucket,
+                    key,
+                    rdata,
+                    checksum_sha256=base64.b64encode(hashlib.sha256(rdata).digest()).decode("ascii"),
+                    checksum_type="FULL_OBJECT",
+                )
+            versions = self.state.bucket_map(bucket).get(key, [])
+            if self.headers.get("if-none-match") == "*" and versions:
+                self._send_s3_error(412, "PreconditionFailed", "At least one precondition failed")
+                return
+            if "if-match" in self.headers:
+                want_etag = self.headers["if-match"].strip('"')
+                if not versions or versions[-1]["ETag"] != want_etag:
+                    self._send_s3_error(412, "PreconditionFailed", "IfMatch failed")
+                    return
+            entry = self._put_version_locked(
+                bucket,
+                key,
+                body,
+                checksum_sha256=got_b64,
+                checksum_type="FULL_OBJECT",
+            )
+            self.state.put_calls.append(key)
+        self._send(
+            200,
+            b"",
+            {
+                "ETag": f'"{entry["ETag"]}"',
+                "x-amz-version-id": str(entry["VersionId"]),
+                "x-amz-checksum-sha256": got_b64,
+            },
+        )
+
+    def do_POST(self) -> None:  # noqa: N802
+        bucket, key, qp = self._parse()
+        body = self._read_body()
+        if "uploads" in qp:
+            algo = self.headers.get("x-amz-checksum-algorithm", "")
+            ctype = self.headers.get("x-amz-checksum-type", "")
+            if algo == "SHA256" and ctype == "FULL_OBJECT":
+                self._send_s3_error(400, "InvalidRequest", "FULL_OBJECT checksum type unsupported with SHA256")
+                return
+            with self.state.lock:
+                uid = f"mpu-{len(self.state.uploads) + 1}"
+                self.state.uploads[uid] = {"bucket": bucket, "key": key, "parts": {}, "checksum_type": ctype or "COMPOSITE"}
+            root = ET.Element("InitiateMultipartUploadResult")
+            ET.SubElement(root, "Bucket").text = bucket
+            ET.SubElement(root, "Key").text = key
+            ET.SubElement(root, "UploadId").text = uid
+            self._send(200, ET.tostring(root, encoding="utf-8"), {"Content-Type": "application/xml"})
+            return
+
+        if "uploadId" in qp:
+            uid = qp["uploadId"][0]
+            if "x-amz-mpu-object-size" in self.headers:
+                self._send_s3_error(400, "InvalidRequest", "Invalid header x-amz-mpu-object-size")
+                return
+            req_xml = ET.fromstring(body)
+            req_parts = []
+            for pe in req_xml.findall("*"):
+                if pe.tag.split("}", 1)[-1] != "Part":
+                    continue
+                vals = {c.tag.split("}", 1)[-1]: (c.text or "") for c in pe}
+                req_parts.append(
+                    (
+                        int(vals.get("PartNumber") or "0"),
+                        vals.get("ETag", "").strip('"'),
+                        vals.get("ChecksumSHA256", ""),
+                    )
+                )
+            with self.state.lock:
+                up = self.state.uploads.get(uid)
+                if up is None or up["key"] != key:
+                    self._send_s3_error(404, "NoSuchUpload", "Missing upload")
+                    return
+                if key in self.state.inject_race_on_key:
+                    rdata = self.state.inject_race_on_key.pop(key)
+                    self._put_version_locked(
+                        bucket,
+                        key,
+                        rdata,
+                        checksum_sha256=base64.b64encode(hashlib.sha256(rdata).digest()).decode("ascii"),
+                        checksum_type="FULL_OBJECT",
+                    )
+                if self.headers.get("if-none-match") == "*" and self.state.bucket_map(bucket).get(key):
+                    self._send_s3_error(412, "PreconditionFailed", "Conditional completion 412")
+                    return
+                assembled = bytearray()
+                concat_hashes = bytearray()
+                for pnum, etag, csum in req_parts:
+                    stored = up["parts"].get(pnum)  # type: ignore[union-attr]
+                    if not stored or stored["etag"] != etag or stored["checksum"] != csum:
+                        self._send_s3_error(400, "InvalidPart", "InvalidPart")
+                        return
+                    assembled.extend(stored["data"])
+                    concat_hashes.extend(stored["raw_sha256"])
+                data = bytes(assembled)
+                want_mp_size = self.headers.get("x-amz-mp-object-size")
+                if want_mp_size is not None and int(want_mp_size) != len(data):
+                    self._send_s3_error(400, "InvalidRequest", "x-amz-mp-object-size mismatch")
+                    return
+                want_ctype = self.headers.get("x-amz-checksum-type")
+                if want_ctype and want_ctype != up["checksum_type"]:
+                    self._send_s3_error(400, "BadDigest", "ChecksumType mismatch")
+                    return
+                comp_b64 = base64.b64encode(hashlib.sha256(bytes(concat_hashes)).digest()).decode("ascii")
+                want_csum = self.headers.get("x-amz-checksum-sha256")
+                if want_csum and want_csum not in (comp_b64, f"{comp_b64}-{len(req_parts)}"):
+                    self._send_s3_error(400, "BadDigest", "Composite ChecksumSHA256 mismatch")
+                    return
+                composite_header = f"{comp_b64}-{len(req_parts)}"
+                obj_etag = f"{hashlib.md5(data).hexdigest()}-{len(req_parts)}"
+                entry = self._put_version_locked(
+                    bucket,
+                    key,
+                    data,
+                    checksum_sha256=composite_header,
+                    checksum_type="COMPOSITE",
+                    etag=obj_etag,
+                    vid_tag=f"mpu{len(req_parts)}",
+                )
+                self.state.last_complete_headers[key] = {k.lower(): v for k, v in self.headers.items()}
+                self.state.completed_uploads.append(key)
+                self.state.put_calls.append(key)
+                self.state.uploads.pop(uid, None)
+            root = ET.Element("CompleteMultipartUploadResult")
+            ET.SubElement(root, "Bucket").text = bucket
+            ET.SubElement(root, "Key").text = key
+            ET.SubElement(root, "ETag").text = f'"{obj_etag}"'
+            ET.SubElement(root, "ChecksumSHA256").text = composite_header
+            ET.SubElement(root, "ChecksumType").text = "COMPOSITE"
+            self._send(
+                200,
+                ET.tostring(root, encoding="utf-8"),
+                {"Content-Type": "application/xml", "x-amz-version-id": str(entry["VersionId"])},
+            )
+            return
+
+        self._send(400)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        _, key, _ = self._parse()
+        with self.state.lock:
+            self.state.delete_calls.append(key)
+        self._send_s3_error(403, "AccessDenied", "DELETE / AbortMultipartUpload forbidden under no-delete policy")
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+def start_mock_s3() -> tuple[_ThreadedHTTPServer, MockVersionedS3State, str]:
+    state = MockVersionedS3State()
+
+    class Handler(_MockVersionedS3Handler):
+        pass
+
+    Handler.state = state
+    srv = _ThreadedHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    host, port = srv.server_address
+    return srv, state, f"http://{host}:{port}"
 
 
 @unittest.skipIf(yaml is None, "PyYAML is required for manifest YAML policy checks")
@@ -409,13 +632,13 @@ class ManifestPolicyTests(unittest.TestCase):
         self.assertEqual(cron["spec"]["concurrencyPolicy"], "Forbid")
         self.assertEqual(cron["spec"]["timeZone"], "America/Los_Angeles")
         self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["backoffLimit"], 1)
-        self.assertGreater(cron["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"], 0)
+        self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"], 3600)
         self.assertFalse(pod_spec["automountServiceAccountToken"])
 
         init_img = pod_spec["initContainers"][0]["image"]
         upload_img = pod_spec["containers"][0]["image"]
-        self.assertIn("frigate:0.18.2@sha256:", init_img)
-        self.assertIn("amazon/aws-cli:2.37.8@sha256:", upload_img)
+        self.assertEqual(init_img, PINNED_FRIGATE_IMAGE)
+        self.assertEqual(upload_img, PINNED_SDK_IMAGE)
 
         for policy in pvc_backup.PVC_POLICIES.values():
             self.assertNotEqual(policy.strategy, "app_export_or_pending")
@@ -432,6 +655,10 @@ class ManifestPolicyTests(unittest.TestCase):
                         self.assertTrue(vm.get("readOnly"), f"{vm['mountPath']} must stay readOnly")
                         pvc_key = vm["mountPath"].removeprefix("/pvcs/")
                         self.assertIn(pvc_key, pvc_backup.PVC_POLICIES)
+
+        upload_env = {e["name"]: e.get("value") for e in pod_spec["containers"][0].get("env", [])}
+        self.assertEqual(upload_env.get("HOME"), "/tmp")
+        self.assertEqual(upload_env.get("S3_DEADLINE_SECONDS"), "3300")
 
         ks = yaml.safe_load((REPO_ROOT / "kubernetes/apps/backups/kustomization.yaml").read_text())
         cm_files = ks["configMapGenerator"][0]["files"]
@@ -471,22 +698,23 @@ class ManifestPolicyTests(unittest.TestCase):
         self.assertIn("JellyfinBackupJobFailed", jf_alerts)
         self.assertIn("JellyfinBackupStale", jf_alerts)
 
-    def test_restore_job_template_pins_version_id_and_retains_scratch(self):
+    def test_restore_job_template_uses_boto3_runtime_pins_version_id_and_retains_scratch(self):
         job_text = (REPO_ROOT / "kubernetes/apps/backups/restore-check/job-template.yaml").read_text()
         job = yaml.safe_load(job_text)
         self.assertNotIn("ttlSecondsAfterFinished", job["spec"])
         init_c = job["spec"]["template"]["spec"]["initContainers"][0]
         verify_c = job["spec"]["template"]["spec"]["containers"][0]
-        self.assertIn("amazon/aws-cli:2.37.8@sha256:", init_c["image"])
-        self.assertIn("frigate:0.18.2@sha256:", verify_c["image"])
+        self.assertEqual(init_c["image"], PINNED_SDK_IMAGE)
+        self.assertEqual(verify_c["image"], PINNED_FRIGATE_IMAGE)
+        self.assertEqual(init_c["command"][0], "/var/lang/bin/python3")
+        init_mounts = {m["name"]: m for m in init_c["volumeMounts"]}
+        self.assertTrue(init_mounts["scripts"]["readOnly"])
         init_cmd = "\n".join(init_c["command"])
         self.assertIn("SNAPSHOT_RELPATH", init_cmd)
-        self.assertIn("s3_version_id", init_cmd)
-        self.assertIn("--version-id", init_cmd)
-        self.assertIn("s3api", init_cmd)
-        self.assertIn("get-object", init_cmd)
+        self.assertIn("download_snapshot_set", init_cmd)
+        self.assertNotIn("aws", init_cmd)
 
-    def test_no_delete_abort_sync_or_accidental_flux_envsubst(self):
+    def test_no_delete_abort_sync_cli_pip_or_accidental_flux_envsubst(self):
         for rel in (
             "kubernetes/apps/backups/pvc-backup-cronjob.yaml",
             "kubernetes/apps/backups/scripts/run_backup.sh",
@@ -501,8 +729,17 @@ class ManifestPolicyTests(unittest.TestCase):
             text = (REPO_ROOT / rel).read_text()
             self.assertNotIn("--delete", text, f"--delete must not appear in {rel}")
             self.assertNotIn("delete-object", text, f"delete-object must not appear in {rel}")
+            self.assertNotIn("delete_object", text, f"delete_object must not appear in {rel}")
             self.assertNotIn("abort-multipart-upload", text, f"abort-multipart-upload must not appear in {rel}")
+            self.assertNotIn("abort_multipart_upload", text, f"abort_multipart_upload must not appear in {rel}")
             self.assertNotIn("s3 rm", text, f"s3 rm must not appear in {rel}")
+            self.assertNotIn("pip install", text, f"runtime pip must not appear in {rel}")
+            if rel in (
+                "kubernetes/apps/backups/scripts/s3_upload.py",
+                "kubernetes/apps/backups/scripts/restore_verify.py",
+            ):
+                self.assertNotIn("import subprocess", text, f"CLI subprocess transport must not appear in {rel}")
+                self.assertNotIn("subprocess.", text, f"CLI subprocess transport must not appear in {rel}")
             if rel != "kubernetes/apps/backups/pvc-backup-cronjob.yaml":
                 self.assertIsNone(re.search(r"\$\{[^}]+\}", text), f"Unexpected Flux envsubst token in {rel}")
 
@@ -515,6 +752,153 @@ class ManifestPolicyTests(unittest.TestCase):
         self.assertIn('condition="true"', alerts["PvcBackupJobFailed"]["expr"])
         self.assertIn("PvcBackupStale", alerts)
         self.assertIn("kube_cronjob_info", alerts["PvcBackupStale"]["expr"])
+
+
+@unittest.skipIf(Stubber is None, "boto3/botocore is required for SDK model Stubber validation")
+class SDKStubberValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.s3 = s3_upload.S3Client(
+            "test-bucket",
+            "eu-north-1",
+            access_key="test-ak",
+            secret_key="test-sk",
+            max_bandwidth="0",
+        )
+
+    def tearDown(self) -> None:
+        self.s3.close()
+
+    def test_stubber_validates_real_botocore_models_and_no_delete_methods(self):
+        for forbidden in ("delete_object", "delete_objects", "abort_multipart_upload"):
+            self.assertFalse(hasattr(self.s3, forbidden))
+
+        stubber = Stubber(self.s3.client)
+        payload = b"sdk-stubber-payload"
+        sha_hex = hashlib.sha256(payload).hexdigest()
+        sha_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
+        comp_b64 = s3_upload.composite_sha256_b64([hashlib.sha256(payload).digest()])
+
+        stubber.add_response(
+            "head_object",
+            {
+                "VersionId": "v1-head",
+                "ContentLength": len(payload),
+                "ETag": '"e1"',
+                "ChecksumSHA256": sha_b64,
+                "ChecksumType": "FULL_OBJECT",
+            },
+            {"Bucket": "test-bucket", "Key": "content/sha256/aa", "ChecksumMode": "ENABLED"},
+        )
+        stubber.add_response(
+            "put_object",
+            {"VersionId": "v1-put", "ETag": '"e1"', "ChecksumSHA256": sha_b64},
+            {
+                "Bucket": "test-bucket",
+                "Key": "content/sha256/aa",
+                "Body": ANY,
+                "ContentLength": len(payload),
+                "ChecksumAlgorithm": "SHA256",
+                "ChecksumSHA256": sha_b64,
+                "Metadata": {"sha256": sha_hex},
+                "IfNoneMatch": "*",
+            },
+        )
+        stubber.add_response(
+            "create_multipart_upload",
+            {"UploadId": "uid-123"},
+            {
+                "Bucket": "test-bucket",
+                "Key": "sets/2026-12-19/run1/snapshots/big.db",
+                "ChecksumAlgorithm": "SHA256",
+                "ChecksumType": "COMPOSITE",
+                "Metadata": {"sha256": sha_hex},
+            },
+        )
+        stubber.add_response(
+            "upload_part",
+            {"ETag": '"part-etag-1"', "ChecksumSHA256": sha_b64},
+            {
+                "Bucket": "test-bucket",
+                "Key": "sets/2026-12-19/run1/snapshots/big.db",
+                "UploadId": "uid-123",
+                "PartNumber": 1,
+                "Body": ANY,
+                "ContentLength": len(payload),
+                "ChecksumAlgorithm": "SHA256",
+                "ChecksumSHA256": sha_b64,
+            },
+        )
+        stubber.add_response(
+            "complete_multipart_upload",
+            {
+                "VersionId": "v1-mpu",
+                "ETag": '"big-1"',
+                "ChecksumSHA256": f"{comp_b64}-1",
+                "ChecksumType": "COMPOSITE",
+            },
+            {
+                "Bucket": "test-bucket",
+                "Key": "sets/2026-12-19/run1/snapshots/big.db",
+                "UploadId": "uid-123",
+                "MultipartUpload": {
+                    "Parts": [{"PartNumber": 1, "ETag": '"part-etag-1"', "ChecksumSHA256": sha_b64}]
+                },
+                "ChecksumType": "COMPOSITE",
+                "ChecksumSHA256": comp_b64,
+                "MpuObjectSize": len(payload),
+                "IfNoneMatch": "*",
+            },
+        )
+        stubber.add_response(
+            "get_object",
+            {
+                "VersionId": "v1-mpu",
+                "ETag": '"big-1"',
+                "ContentLength": len(payload),
+                "ChecksumSHA256": f"{comp_b64}-1",
+                "ChecksumType": "COMPOSITE",
+                "Body": StreamingBody(io.BytesIO(payload), len(payload)),
+            },
+            {
+                "Bucket": "test-bucket",
+                "Key": "sets/2026-12-19/run1/snapshots/big.db",
+                "VersionId": "v1-mpu",
+                "ChecksumMode": "ENABLED",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as td, stubber:
+            fp = Path(td) / "f.bin"
+            fp.write_bytes(payload)
+            h = self.s3.head_object("content/sha256/aa")
+            self.assertEqual(h["VersionId"], "v1-head")
+            put_resp = self.s3.put_object_file(fp, "content/sha256/aa", len(payload), sha_hex, sha_b64)
+            self.assertEqual(put_resp["VersionId"], "v1-put")
+            uid = self.s3.create_multipart_upload("sets/2026-12-19/run1/snapshots/big.db", sha_hex)
+            part = self.s3.upload_part("sets/2026-12-19/run1/snapshots/big.db", uid, 1, payload, sha_b64)
+            comp = self.s3.complete_multipart_upload(
+                "sets/2026-12-19/run1/snapshots/big.db", uid, [part], len(payload), comp_b64
+            )
+            self.assertEqual(comp["VersionId"], "v1-mpu")
+            dl_dest = Path(td) / "downloaded.bin"
+            dl = self.s3.get_object_to_file(
+                "sets/2026-12-19/run1/snapshots/big.db",
+                dl_dest,
+                version_id="v1-mpu",
+                expected_bytes=len(payload),
+                expected_sha256_hex=sha_hex,
+            )
+            self.assertEqual(dl["VersionId"], "v1-mpu")
+            self.assertEqual(dl_dest.read_bytes(), payload)
+
+        with self.assertRaises(ParamValidationError):
+            self.s3.client.complete_multipart_upload(
+                Bucket="test-bucket",
+                Key="k",
+                UploadId="u",
+                MultipartUpload={"Parts": []},
+                MpuObjectSize_TYPO=123,
+            )
 
 
 class ConcurrentWalAndStagingTests(unittest.TestCase):
@@ -745,7 +1129,6 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
                         local_set_dir=s3_set,
                     )
 
-            # Missing s3_version_id must fail closed by default
             no_vid_m = json.loads(json.dumps(base_manifest))
             del no_vid_m["pvcs"]["home-assistant-config"]["snapshot"]["s3_version_id"]
             (s3_set / "manifest.json").write_text(json.dumps(no_vid_m))
@@ -782,8 +1165,6 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
     def test_frigate_vec0_missing_extension_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Even without vec0 loaded, a DB claiming vec0 in sqlite_master must fail closed
-            # when SQLITE_VEC_PATH points to a nonexistent extension.
             db = root / "frigate_stub.db"
             conn = sqlite3.connect(str(db))
             try:
@@ -819,7 +1200,6 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
             live_db = root / "live_frigate.db"
             _create_realistic_frigate_vec0_db(live_db, vec_ext)
 
-            # Export realistic WAL + vec0 database via sqlite3.backup() into frigate-config/backups/
             exported = pvcs / "frigate-config/backups/frigate-2026-12-19T233000Z.db"
             exported.parent.mkdir(parents=True, exist_ok=True)
             src = sqlite3.connect(f"file:{live_db}?mode=ro", uri=True, timeout=10.0)
@@ -830,11 +1210,9 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
                 dst.close()
                 src.close()
 
-            # Missing vec0 extension MUST fail closed on realistic vec0 DB
             with self.assertRaises(ValueError):
                 pvc_backup.verify_sqlite_offline(exported, vec_ext_path=str(root / "nope.so"))
 
-            # Full staging verification with vec0 extension succeeds and records counts
             staging = root / "staging"
             manifest = pvc_backup.stage_backups(pvcs, staging, run_id="vec0-run-1")
             self.assertEqual(manifest["staging_status"], "succeeded", manifest["errors"])
@@ -850,7 +1228,6 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
             self.assertEqual(ver["tables"]["vec_thumbnails"], 2)
             self.assertEqual(ver["tables"]["vec_descriptions"], 1)
 
-            # Isolated restore verification of realistic Frigate vec0 snapshot
             snap["s3_version_id"] = "v1-vec0"
             manifest["status"] = "succeeded"
             (staging / "manifest.json").write_text(json.dumps(manifest))
@@ -863,7 +1240,6 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
             self.assertEqual(report["tables"]["vec_thumbnails"], 2)
             self.assertIn("vec_thumbnails", report["vec0_tables"])
 
-            # Corrupting vector chunk shadow table fails closed even if SQLite B-tree pages remain intact
             corrupted = root / "corrupted_vec0.db"
             shutil.copy2(exported, corrupted)
             cconn = sqlite3.connect(str(corrupted))
@@ -876,100 +1252,111 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
                 pvc_backup.verify_sqlite_offline(corrupted, require_vec0=True)
 
 
-class VersionedConditionalUploadAndRestoreTests(unittest.TestCase):
-    def _setup_env(self, root: Path):
-        fake_bin = root / "bin"
-        fake_bin.mkdir(exist_ok=True)
-        s3_state = root / "s3_state"
-        s3_state.mkdir(exist_ok=True)
-        aws_log = root / "aws_calls.log"
-        _install_mock_aws(fake_bin)
+@unittest.skipIf(boto3 is None, "boto3/botocore is required for HTTP S3 emulator tests")
+class VersionedHTTPMockS3Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.srv, self.state, self.endpoint = start_mock_s3()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "AWS_ACCESS_KEY_ID": "test-access-key",
+                "AWS_SECRET_ACCESS_KEY": "test-secret-key",
+                "AWS_DEFAULT_REGION": "eu-north-1",
+                "AWS_ENDPOINT_URL_S3": self.endpoint,
+                "S3_BUCKET": "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs",
+                "S3_MAX_BANDWIDTH": "0",
+            },
+        )
+        self._env_patch.start()
 
-        env = os.environ.copy()
-        env["PATH"] = f"{fake_bin}:{env['PATH']}"
-        env["MOCK_S3_STATE"] = str(s3_state)
-        env["MOCK_AWS_LOG"] = str(aws_log)
-        env["S3_BUCKET"] = "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs"
-        return s3_state, aws_log, env
+    def tearDown(self) -> None:
+        self.assertEqual(self.state.delete_calls, [], "Backup/restore must never issue remote DELETE calls")
+        self._env_patch.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
 
-    def _s3_index(self, s3_state: Path) -> dict[str, list[dict[str, object]]]:
-        return json.loads((s3_state / "versions.json").read_text())["boundcorp-backups-eu-north-1"]
+    def _s3_bucket(self) -> dict[str, list[dict[str, object]]]:
+        return self.state.bucket_map("boundcorp-backups-eu-north-1")
 
-    def _read_s3_version(self, s3_state: Path, key: str, version_id: str | None = None) -> bytes:
-        versions = self._s3_index(s3_state)[key]
+    def _read_s3_version(self, key: str, version_id: str | None = None) -> bytes:
+        versions = self._s3_bucket()[key]
         entry = next(v for v in versions if v["VersionId"] == version_id) if version_id else versions[-1]
-        return (s3_state / "blobs" / entry["BlobFile"]).read_bytes()
+        return bytes(entry["Data"])  # type: ignore[arg-type]
+
+    def _build_basic_pvcs(self, root: Path) -> Path:
+        pvcs = root / "pvcs"
+        (pvcs / "esphome-config").mkdir(parents=True)
+        (pvcs / "esphome-config/node.yaml").write_text("name: node1\n")
+        (pvcs / "birdweather-media").mkdir(parents=True)
+        (pvcs / "birdweather-media/sound.wav").write_bytes(b"RIFFdata-unchanged")
+        (pvcs / "birdweather-media/dangling.link").symlink_to("/nonexistent/target")
+
+        ha_db = root / "ha.db"
+        _create_sqlite_db(ha_db, table="states", rows=[(1, "SECRET_TOKEN")])
+        _build_ha_tar(pvcs / "home-assistant-config/backups/Custom_backup_1.tar", ha_db)
+        (pvcs / "home-assistant-config/home-assistant_v2.db-wal").write_bytes(b"live-wal")
+        (pvcs / "home-assistant-config/configuration.yaml").write_text("homeassistant: {}\n")
+        return pvcs
 
     def test_conditional_puts_version_pinning_dedup_30d_lifecycle_and_exact_restore(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            s3_state, aws_log, env = self._setup_env(root)
+            pvcs = self._build_basic_pvcs(root)
+            s3_uri = "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs"
 
-            pvcs = root / "pvcs"
-            (pvcs / "esphome-config").mkdir(parents=True)
-            (pvcs / "esphome-config/node.yaml").write_text("name: node1\n")
-            (pvcs / "birdweather-media").mkdir(parents=True)
-            (pvcs / "birdweather-media/sound.wav").write_bytes(b"RIFFdata-unchanged")
-            (pvcs / "birdweather-media/dangling.link").symlink_to("/nonexistent/target")
-
-            ha_db = root / "ha.db"
-            _create_sqlite_db(ha_db, table="states", rows=[(1, "SECRET_TOKEN")])
-            _build_ha_tar(pvcs / "home-assistant-config/backups/Custom_backup_1.tar", ha_db)
-            (pvcs / "home-assistant-config/home-assistant_v2.db-wal").write_bytes(b"live-wal")
-            (pvcs / "home-assistant-config/configuration.yaml").write_text("homeassistant: {}\n")
-
-            env["PVCS_ROOT"] = str(pvcs)
-
-            # 1. Failure injection: single PVC put failure isolates failure
+            # 1. Failure injection: single PVC HeadObject failure isolates failure -> partial
             staging1 = root / "staging1"
             pvc_backup.stage_backups(pvcs, staging1, run_id="20261219T080000Z-pod1", now_ts=1797667200.0)
-            env["STAGING_DIR"] = str(staging1)
-            env["FAIL_HEAD_SUBSTR"] = hashlib.sha256(b"name: node1\n").hexdigest()
-            res1 = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
-            self.assertNotEqual(res1.returncode, 0)
-            idx1 = self._s3_index(s3_state)
+            self.state.fail_head_substr = hashlib.sha256(b"name: node1\n").hexdigest()
+            rc1 = s3_upload.run_upload(
+                pvcs, staging1, s3_uri, "2026-12-19", "20261219T080000Z-pod1", 0, max_bandwidth="0"
+            )
+            self.assertNotEqual(rc1, 0)
+            bmap1 = self._s3_bucket()
             run1_marker = json.loads(
-                self._read_s3_version(s3_state, "homeops-backup-nfs/status/runs/20261219T080000Z-pod1.json")
+                self._read_s3_version("homeops-backup-nfs/status/runs/20261219T080000Z-pod1.json")
             )
             self.assertEqual(run1_marker["status"], "partial")
             self.assertFalse(run1_marker["complete"])
             self.assertEqual(run1_marker["upload_failed_pvcs"], ["esphome-config"])
-            self.assertNotIn("homeops-backup-nfs/status/latest-complete.json", idx1)
-            env.pop("FAIL_HEAD_SUBSTR", None)
+            self.assertNotIn("homeops-backup-nfs/status/latest-complete.json", bmap1)
+            self.state.fail_head_substr = ""
 
-            # 2. Failure injection: set manifest.json upload fails -> run status marker must NOT say succeeded
+            # 2. Failure injection: set manifest.json upload fails -> run status marker MUST NOT say succeeded
             staging2 = root / "staging2"
             pvc_backup.stage_backups(pvcs, staging2, run_id="20261219T080200Z-pod2", now_ts=1797667320.0)
-            env["STAGING_DIR"] = str(staging2)
-            env["FAIL_PUT_SUBSTR"] = "sets/2026-12-19/20261219T080200Z-pod2/manifest.json"
-            res2 = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
-            self.assertNotEqual(res2.returncode, 0)
+            self.state.fail_put_substr = "sets/2026-12-19/20261219T080200Z-pod2/manifest.json"
+            rc2 = s3_upload.run_upload(
+                pvcs, staging2, s3_uri, "2026-12-19", "20261219T080200Z-pod2", 0, max_bandwidth="0"
+            )
+            self.assertNotEqual(rc2, 0)
             run2_marker = json.loads(
-                self._read_s3_version(s3_state, "homeops-backup-nfs/status/runs/20261219T080200Z-pod2.json")
+                self._read_s3_version("homeops-backup-nfs/status/runs/20261219T080200Z-pod2.json")
             )
             self.assertNotEqual(run2_marker["status"], "succeeded")
             self.assertFalse(run2_marker["complete"])
-            env.pop("FAIL_PUT_SUBSTR", None)
+            self.state.fail_put_substr = ""
 
-            # 3. Healthy Run 3 -> succeeds, uses content-addressed blobs & exact VersionIds
+            # 3. Healthy Run 3 via run_backup.sh -> succeeds, immutable blobs & exact VersionIds
             staging3 = root / "staging3"
             pvc_backup.stage_backups(pvcs, staging3, run_id="20261219T080600Z-pod3", now_ts=1797667560.0)
+            env = os.environ.copy()
+            env["PVCS_ROOT"] = str(pvcs)
             env["STAGING_DIR"] = str(staging3)
             res3 = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
             self.assertEqual(res3.returncode, 0, res3.stderr + res3.stdout)
 
-            idx3 = self._s3_index(s3_state)
-            # Never writes to mutable files/ stable keys
-            self.assertFalse(any(k.startswith("homeops-backup-nfs/files/") for k in idx3))
+            bmap3 = self._s3_bucket()
+            self.assertFalse(any(k.startswith("homeops-backup-nfs/files/") for k in bmap3))
             set3_prefix = "homeops-backup-nfs/sets/2026-12-19/20261219T080600Z-pod3"
-            m3 = json.loads(self._read_s3_version(s3_state, f"{set3_prefix}/manifest.json"))
+            m3 = json.loads(self._read_s3_version(f"{set3_prefix}/manifest.json"))
             self.assertEqual(m3["status"], "succeeded")
             self.assertTrue(m3["complete"])
             ha_snap3 = m3["pvcs"]["home-assistant-config"]["snapshot"]
             self.assertTrue(ha_snap3["s3_version_id"])
             self.assertEqual(ha_snap3["s3_key"], f"{set3_prefix}/{ha_snap3['staged_relpath']}")
 
-            # 4. Modify esphome-config/node.yaml, keep birdweather sound.wav unchanged, run Run 4
+            # 4. Modify esphome-config/node.yaml, keep birdweather sound.wav unchanged -> Run 4
             (pvcs / "esphome-config/node.yaml").write_text("name: node1-updated\n")
             ha_db2 = root / "ha2.db"
             _create_sqlite_db(ha_db2, table="states", rows=[(1, "SECRET_TOKEN"), (2, "NEW_ROW")])
@@ -981,140 +1368,540 @@ class VersionedConditionalUploadAndRestoreTests(unittest.TestCase):
             self.assertEqual(res4.returncode, 0, res4.stderr + res4.stdout)
 
             set4_prefix = "homeops-backup-nfs/sets/2026-12-20/20261220T080600Z-pod4"
-            m4 = json.loads(self._read_s3_version(s3_state, f"{set4_prefix}/manifest.json"))
-            # Unchanged birdweather blob reused without re-upload
+            m4 = json.loads(self._read_s3_version(f"{set4_prefix}/manifest.json"))
             self.assertEqual(m4["pvcs"]["birdweather-media"]["files_index"]["reused_blobs"], 1)
             self.assertEqual(m4["pvcs"]["birdweather-media"]["files_index"]["uploaded_new_blobs"], 0)
-            # Modified node.yaml got a NEW content-addressed blob key (no overwrite)
             node1_hash = hashlib.sha256(b"name: node1\n").hexdigest()
             node2_hash = hashlib.sha256(b"name: node1-updated\n").hexdigest()
             self.assertNotEqual(node1_hash, node2_hash)
 
             # Simulate 30-day NoncurrentVersionExpiration lifecycle rule:
-            # All immutable blobs, files-index, snapshots, and manifests MUST survive because IsLatest=True!
-            expired = _expire_noncurrent_versions_30d(s3_state)
-            self.assertEqual(expired, 1)  # Only the 1 prior version of mutable latest-complete.json expired
-
-            # Verify Run 3 old esphome node.yaml blob still exists intact!
+            expired = self.state.expire_noncurrent_versions_30d()
+            self.assertEqual(expired, 1)  # Only prior version of mutable latest-complete.json expired
             self.assertEqual(
-                self._read_s3_version(s3_state, f"homeops-backup-nfs/content/sha256/{node1_hash}"),
+                self._read_s3_version(f"homeops-backup-nfs/content/sha256/{node1_hash}"),
                 b"name: node1\n",
             )
 
-            # 5. Simulate an out-of-band corrupt v2 overwrite on Run 3's snapshot key in S3;
-            # restore_verify MUST still fetch exact pinned v1 via --version-id and succeed!
+            # 5. Simulate out-of-band corrupt v2 overwrite on Run 3's snapshot key;
+            # restore_verify MUST fetch pinned v1 via VersionId and succeed!
             ha_key3 = ha_snap3["s3_key"]
-            versions_db = json.loads((s3_state / "versions.json").read_text())
-            v_list = versions_db["boundcorp-backups-eu-north-1"][ha_key3]
+            v_list = self._s3_bucket()[ha_key3]
             for v in v_list:
                 v["IsLatest"] = False
-            corrupt_blob = s3_state / "blobs" / "corrupt_v2.bin"
-            corrupt_blob.write_bytes(b"TAMPERED_LATEST_VERSION")
             v_list.append({
                 "VersionId": "v2-tampered",
                 "ETag": hashlib.md5(b"TAMPERED_LATEST_VERSION").hexdigest(),
                 "ContentLength": 23,
                 "ChecksumSHA256": base64.b64encode(hashlib.sha256(b"TAMPERED_LATEST_VERSION").digest()).decode("ascii"),
+                "ChecksumType": "FULL_OBJECT",
                 "IsLatest": True,
-                "BlobFile": corrupt_blob.name,
+                "Data": b"TAMPERED_LATEST_VERSION",
             })
-            (s3_state / "versions.json").write_text(json.dumps(versions_db, indent=2, sort_keys=True))
 
-            old_path = os.environ["PATH"]
-            os.environ["PATH"] = env["PATH"]
-            os.environ["MOCK_S3_STATE"] = env["MOCK_S3_STATE"]
-            os.environ["MOCK_AWS_LOG"] = env["MOCK_AWS_LOG"]
-            try:
-                scratch = root / "restore-s3-pinned"
-                report = restore_verify.verify_isolated_restore(
+            scratch = root / "restore-s3-pinned"
+            report = restore_verify.verify_isolated_restore(
+                pvc_name="home-assistant-config",
+                scratch_dir=scratch,
+                set_prefix=f"s3://boundcorp-backups-eu-north-1/{set3_prefix}",
+                endpoint_url=self.endpoint,
+                max_bandwidth="0",
+            )
+            self.assertTrue(report["version_id_pinned"])
+            self.assertEqual(report["s3_version_id"], ha_snap3["s3_version_id"])
+            self.assertTrue(report["sha256_matched"])
+            self.assertEqual(report["tables"], {"states": 1})
+            self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+
+            # Fail closed on S3 returning wrong VersionId
+            self.state.wrong_get_version_id = "v999-wrong"
+            with self.assertRaises(ValueError):
+                restore_verify.verify_isolated_restore(
                     pvc_name="home-assistant-config",
-                    scratch_dir=scratch,
+                    scratch_dir=root / "restore-wrong-vid",
                     set_prefix=f"s3://boundcorp-backups-eu-north-1/{set3_prefix}",
+                    endpoint_url=self.endpoint,
+                    max_bandwidth="0",
                 )
-                self.assertTrue(report["version_id_pinned"])
-                self.assertEqual(report["s3_version_id"], ha_snap3["s3_version_id"])
-                self.assertTrue(report["sha256_matched"])
-                self.assertEqual(report["tables"], {"states": 1})
-                self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+            self.state.wrong_get_version_id = ""
 
-                # Fail closed if S3 returns wrong VersionId on get-object
-                os.environ["MOCK_GET_WRONG_VID"] = "v999-wrong"
-                with self.assertRaises(ValueError):
-                    restore_verify.verify_isolated_restore(
-                        pvc_name="home-assistant-config",
-                        scratch_dir=root / "restore-wrong-vid",
-                        set_prefix=f"s3://boundcorp-backups-eu-north-1/{set3_prefix}",
-                    )
-            finally:
-                os.environ.pop("MOCK_GET_WRONG_VID", None)
-                os.environ["PATH"] = old_path
-                os.environ.pop("MOCK_S3_STATE", None)
-                os.environ.pop("MOCK_AWS_LOG", None)
+            # Fail closed on corrupt downloaded bytes
+            self.state.corrupt_get_data_for.add(ha_key3)
+            with self.assertRaises(ValueError):
+                restore_verify.verify_isolated_restore(
+                    pvc_name="home-assistant-config",
+                    scratch_dir=root / "restore-corrupt-bytes",
+                    set_prefix=f"s3://boundcorp-backups-eu-north-1/{set3_prefix}",
+                    endpoint_url=self.endpoint,
+                    max_bandwidth="0",
+                )
 
-            log_text = aws_log.read_text()
-            self.assertIn("--if-none-match *", log_text)
-            self.assertIn("--version-id", log_text)
-            self.assertNotIn("--delete", log_text)
-
-    def test_version_races_collisions_and_multipart_if_none_match(self):
+    def test_existing_blob_never_trusted_on_size_or_composite_checksum_alone(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            s3_state, aws_log, env = self._setup_env(root)
-
             pvcs = root / "pvcs"
             (pvcs / "esphome-config").mkdir(parents=True)
-            # 100 KiB file to test multipart upload (> single_put_max_bytes=64 KiB, part=40 KiB -> 3 parts)
-            payload = b"ESPHOME_CONFIG_DATA_" * 5120
-            (pvcs / "esphome-config/large.bin").write_bytes(payload)
+            payload = b"ESPHOME_PAYLOAD_BYTES"
+            (pvcs / "esphome-config/item.bin").write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            bkey = f"homeops-backup-nfs/content/sha256/{digest}"
+            s3_uri = "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs"
+
+            # Case A: Same length, corrupted bytes, NO checksum header -> safehashget detects poisoning & fails PVC
+            bad_same_len = b"X" * len(payload)
+            self._s3_bucket()[bkey] = [{
+                "VersionId": "v1-bad",
+                "ETag": "bad",
+                "ContentLength": len(payload),
+                "ChecksumSHA256": None,
+                "ChecksumType": "",
+                "IsLatest": True,
+                "Data": bad_same_len,
+            }]
+            self.state.omit_checksum_header_for.add(bkey)
+            staging1 = root / "staging1"
+            pvc_backup.stage_backups(pvcs, staging1, run_id="20261219T091000Z-poison1", now_ts=1797671400.0)
+            rc1 = s3_upload.run_upload(
+                pvcs, staging1, s3_uri, "2026-12-19", "20261219T091000Z-poison1", 0, max_bandwidth="0"
+            )
+            self.assertNotEqual(rc1, 0)
+            self.assertIn(bkey, self.state.get_calls)
+            self.assertEqual(self._read_s3_version(bkey), bad_same_len)
+
+            # Case B: Corrupt bytes WITH composite '-2' checksum header -> safehashget detects poisoning
+            self.state.get_calls.clear()
+            self.state.omit_checksum_header_for.clear()
+            self.state.composite_checksum_for.add(bkey)
+            self._s3_bucket()[bkey] = [{
+                "VersionId": "v1-bad-comp",
+                "ETag": "bad-comp",
+                "ContentLength": len(payload),
+                "ChecksumSHA256": base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii"),
+                "ChecksumType": "COMPOSITE",
+                "IsLatest": True,
+                "Data": bad_same_len,
+            }]
+            staging2 = root / "staging2"
+            pvc_backup.stage_backups(pvcs, staging2, run_id="20261219T091500Z-poison2", now_ts=1797671700.0)
+            rc2 = s3_upload.run_upload(
+                pvcs, staging2, s3_uri, "2026-12-19", "20261219T091500Z-poison2", 0, max_bandwidth="0"
+            )
+            self.assertNotEqual(rc2, 0)
+            self.assertIn(bkey, self.state.get_calls)
+
+            # Case C: Valid bytes with composite '-2' header -> safehashget verifies full bytes and reuses
+            self.state.get_calls.clear()
+            self.state.put_calls.clear()
+            self._s3_bucket()[bkey] = [{
+                "VersionId": "v1-ok-comp",
+                "ETag": "ok-comp",
+                "ContentLength": len(payload),
+                "ChecksumSHA256": base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii"),
+                "ChecksumType": "COMPOSITE",
+                "IsLatest": True,
+                "Data": payload,
+            }]
+            staging3 = root / "staging3"
+            pvc_backup.stage_backups(pvcs, staging3, run_id="20261219T092000Z-okcomp", now_ts=1797672000.0)
+            rc3 = s3_upload.run_upload(
+                pvcs, staging3, s3_uri, "2026-12-19", "20261219T092000Z-okcomp", 0, max_bandwidth="0"
+            )
+            self.assertEqual(rc3, 0)
+            self.assertIn(bkey, self.state.get_calls)
+            self.assertNotIn(bkey, self.state.put_calls)
+
+    def test_real_over_64mib_multipart_composite_safehashget_and_version_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+            (pvcs / "birdweather-media").mkdir(parents=True)
+            big_path = pvcs / "birdweather-media/large-recording.bin"
+            big_size = 65 * 1024 * 1024  # > DEFAULT_SINGLE_PUT_MAX_BYTES (64 MiB) -> 5 parts at 16 MiB
+            block = (b"HOMEOPS-65MIB-AUDIO-PATTERN-" * 40000)[: 1024 * 1024]
+            hasher = hashlib.sha256()
+            with big_path.open("wb") as fh:
+                for i in range(65):
+                    chunk = block[:-4] + i.to_bytes(4, "big")
+                    fh.write(chunk)
+                    hasher.update(chunk)
+            big_digest = hasher.hexdigest()
 
             ha_db = root / "ha.db"
             _create_sqlite_db(ha_db, table="states", rows=[(1, "ROW1")])
             _build_ha_tar(pvcs / "home-assistant-config/backups/Custom_backup_1.tar", ha_db)
 
-            env["PVCS_ROOT"] = str(pvcs)
-            env["S3_SINGLE_PUT_MAX_BYTES"] = "65536"
-            env["S3_MULTIPART_PART_BYTES"] = "40960"
-
-            # 1. Multipart upload succeeds with IfNoneMatch=* and exact VersionId
-            staging1 = root / "staging1"
-            pvc_backup.stage_backups(pvcs, staging1, run_id="20261219T090000Z-race1", now_ts=1797670800.0)
-            env["STAGING_DIR"] = str(staging1)
-            res1 = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
-            self.assertEqual(res1.returncode, 0, res1.stderr + res1.stdout)
-            log_text = aws_log.read_text()
-            self.assertIn("create-multipart-upload", log_text)
-            self.assertIn("complete-multipart-upload", log_text)
-            self.assertNotIn("abort-multipart-upload", log_text)
-
-            # 2. Re-running with the SAME RUN_ID MUST fail closed on 412 IfNoneMatch=* (no overwrite!)
-            res_dup = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
-            self.assertNotEqual(res_dup.returncode, 0)
-            self.assertIn("PreconditionFailed", res_dup.stderr)
-
-            # 3. Corrupted pre-existing content-addressed blob (size/checksum mismatch) fails closed!
-            bad_bytes = b"CORRUPT_CONTENT_ON_S3"
-            bad_key = f"homeops-backup-nfs/content/sha256/{hashlib.sha256(bad_bytes).hexdigest()}"
-            vdb = json.loads((s3_state / "versions.json").read_text())
-            vdb["boundcorp-backups-eu-north-1"][bad_key] = [{
-                "VersionId": "v1-corrupt",
-                "ETag": "deadbeef",
-                "ContentLength": 999999,
-                "ChecksumSHA256": "WRONG==",
-                "IsLatest": True,
-                "BlobFile": "missing.bin",
-            }]
-            (s3_state / "versions.json").write_text(json.dumps(vdb))
-            (pvcs / "esphome-config/bad.bin").write_bytes(bad_bytes)
-            staging2 = root / "staging2"
-            pvc_backup.stage_backups(pvcs, staging2, run_id="20261219T090500Z-corrupt", now_ts=1797671100.0)
-            env["STAGING_DIR"] = str(staging2)
-            res_bad = subprocess.run(["bash", str(SCRIPTS_DIR / "run_backup.sh")], env=env, capture_output=True, text=True)
-            self.assertNotEqual(res_bad.returncode, 0)
-            run2_marker = json.loads(
-                (s3_state / "blobs" / self._s3_index(s3_state)["homeops-backup-nfs/status/runs/20261219T090500Z-corrupt.json"][-1]["BlobFile"]).read_text()
+            staging = root / "staging"
+            pvc_backup.stage_backups(pvcs, staging, run_id="20261219T093800Z-big", now_ts=1797673080.0)
+            rc = s3_upload.run_upload(
+                pvcs,
+                staging,
+                "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs",
+                "2026-12-19",
+                "20261219T093800Z-big",
+                0,
+                max_bandwidth="0",
             )
-            self.assertEqual(run2_marker["upload_failed_pvcs"], ["esphome-config"])
-            self.assertEqual(run2_marker["status"], "partial")
+            self.assertEqual(rc, 0)
+
+            big_key = f"homeops-backup-nfs/content/sha256/{big_digest}"
+            self.assertIn(big_key, self.state.completed_uploads)
+            obj = self._s3_bucket()[big_key][-1]
+            self.assertEqual(obj["ContentLength"], big_size)
+            self.assertEqual(obj["ChecksumType"], "COMPOSITE")
+            self.assertTrue(str(obj["ChecksumSHA256"]).endswith("-5"))
+            hdrs = self.state.last_complete_headers[big_key]
+            self.assertEqual(hdrs["x-amz-mp-object-size"], str(big_size))
+            self.assertEqual(hdrs["x-amz-checksum-type"], "COMPOSITE")
+            self.assertEqual(hdrs["if-none-match"], "*")
+            # Post-completion verify_existing_object invoked safehashget due to COMPOSITE checksum.
+            self.assertIn(big_key, self.state.get_calls)
+
+            # Verify pinned VersionId restore via download_snapshot_set + local offline verify_isolated_restore
+            dl_dir = root / "dl-set"
+            ha_snap = json.loads((staging / "manifest.json").read_text())["pvcs"]["home-assistant-config"]["snapshot"]
+            rc_dl = restore_verify.main([
+                "--download-only",
+                "--pvc", "home-assistant-config",
+                "--set-prefix", "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/2026-12-19/20261219T093800Z-big",
+                "--expected-relpath", ha_snap["staged_relpath"],
+                "--scratch-dir", str(dl_dir),
+                "--endpoint-url", self.endpoint,
+                "--max-bandwidth", "0",
+            ])
+            self.assertEqual(rc_dl, 0)
+            rep_split = restore_verify.verify_isolated_restore(
+                pvc_name="home-assistant-config",
+                scratch_dir=root / "split-verified",
+                local_set_dir=dl_dir,
+            )
+            self.assertTrue(rep_split["version_id_pinned"])
+            self.assertEqual(rep_split["tables"], {"states": 1})
+
+            with self.assertRaises(ValueError):
+                restore_verify.download_snapshot_set(
+                    pvc_name="home-assistant-config",
+                    set_prefix="s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/2026-12-19/20261219T093800Z-big",
+                    scratch_set_dir=root / "dl-bad-rel",
+                    expected_relpath="snapshots/home-assistant-config/wrong.tar",
+                    endpoint_url=self.endpoint,
+                    max_bandwidth="0",
+                )
+
+    def test_412_expect_100_races_duplicate_run_id_mutation_and_503_retries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+            (pvcs / "esphome-config").mkdir(parents=True)
+            payload = b"ESPHOME_RACE_PAYLOAD_" * 100
+            (pvcs / "esphome-config/race.yaml").write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            bkey = f"homeops-backup-nfs/content/sha256/{digest}"
+            s3_uri = "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs"
+
+            # 1. Single-PUT Expect: 100-continue early 412 with valid winner + transient 503 retries
+            self.state.early_close_412_keys.add(bkey)
+            self.state.inject_race_on_key[bkey] = payload
+            self.state.transient_503_once.append(("HEAD", bkey))
+            staging1 = root / "staging1"
+            pvc_backup.stage_backups(pvcs, staging1, run_id="20261219T094000Z-r1", now_ts=1797673200.0)
+            rc1 = s3_upload.run_upload(
+                pvcs, staging1, s3_uri, "2026-12-19", "20261219T094000Z-r1", 0, max_bandwidth="0"
+            )
+            self.assertEqual(rc1, 0)
+            self.assertNotIn(bkey, self.state.put_calls)
+
+            # 2. Re-running with SAME RUN_ID MUST fail closed on 412 IfNoneMatch=* (no overwrite!)
+            rc_dup = s3_upload.run_upload(
+                pvcs, staging1, s3_uri, "2026-12-19", "20261219T094000Z-r1", 0, max_bandwidth="0"
+            )
+            self.assertNotEqual(rc_dup, 0)
+
+            # 3. Multipart 412 race at CompleteMultipartUpload -> verifies winner, zero DELETE, records incomplete
+            big_data = (b"RACE-MPU-" * 250000)[: 2_500_000]
+            (pvcs / "esphome-config/big.bin").write_bytes(big_data)
+            big_key = f"homeops-backup-nfs/content/sha256/{hashlib.sha256(big_data).hexdigest()}"
+            self.state.inject_race_on_key[big_key] = big_data
+            staging2 = root / "staging2"
+            pvc_backup.stage_backups(pvcs, staging2, run_id="20261219T094200Z-r2", now_ts=1797673320.0)
+            rc2 = s3_upload.run_upload(
+                pvcs,
+                staging2,
+                s3_uri,
+                "2026-12-19",
+                "20261219T094200Z-r2",
+                0,
+                single_put_max_bytes=1024 * 1024,
+                multipart_part_bytes=900 * 1024,
+                max_bandwidth="0",
+            )
+            self.assertEqual(rc2, 0)
+            m2 = json.loads(
+                self._read_s3_version("homeops-backup-nfs/sets/2026-12-19/20261219T094200Z-r2/manifest.json")
+            )
+            self.assertEqual(len(m2["incomplete_multipart_uploads"]), 1)
+            self.assertFalse(m2["incomplete_multipart_uploads"][0]["remote_abort_called"])
+
+            # 4. Mid-stream mutation during multipart upload -> fails PVC without completing or deleting
+            mut_path = pvcs / "esphome-config/mutating.bin"
+            mut_data = b"A" * 2_200_000
+            mut_path.write_bytes(mut_data)
+            mut_key = f"homeops-backup-nfs/content/sha256/{hashlib.sha256(mut_data).hexdigest()}"
+            orig_upload_part = s3_upload.S3Client.upload_part
+
+            def mutate_mid(client_self, key, uid, pnum, *a, **kw):
+                res = orig_upload_part(client_self, key, uid, pnum, *a, **kw)
+                if key == mut_key and pnum == 1:
+                    with mut_path.open("r+b") as fh:
+                        fh.seek(1_500_000)
+                        fh.write(b"CORRUPTED-WRITE")
+                return res
+
+            staging3 = root / "staging3"
+            pvc_backup.stage_backups(pvcs, staging3, run_id="20261219T094400Z-r3", now_ts=1797673440.0)
+            with mock.patch.object(s3_upload.S3Client, "upload_part", new=mutate_mid):
+                rc3 = s3_upload.run_upload(
+                    pvcs,
+                    staging3,
+                    s3_uri,
+                    "2026-12-19",
+                    "20261219T094400Z-r3",
+                    0,
+                    single_put_max_bytes=1024 * 1024,
+                    multipart_part_bytes=900 * 1024,
+                    max_bandwidth="0",
+                )
+            self.assertNotEqual(rc3, 0)
+            self.assertNotIn(mut_key, self._s3_bucket())
+            self.assertNotIn(mut_key, self.state.completed_uploads)
+
+
+class PinnedContainerAndScaleTests(unittest.TestCase):
+    def _build_stage_tar(self, extra_files: dict[str, bytes] | None = None) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for rel, path in (
+                ("kubernetes/apps/backups/scripts/pvc_backup.py", SCRIPTS_DIR / "pvc_backup.py"),
+                ("kubernetes/apps/backups/scripts/s3_upload.py", SCRIPTS_DIR / "s3_upload.py"),
+                ("kubernetes/apps/backups/scripts/restore_verify.py", SCRIPTS_DIR / "restore_verify.py"),
+                ("kubernetes/apps/backups/scripts/run_backup.sh", SCRIPTS_DIR / "run_backup.sh"),
+                ("tests/test_pvc_backup.py", Path(__file__)),
+            ):
+                data = path.read_bytes()
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(data)
+                ti.mode = 0o555
+                tf.addfile(ti, io.BytesIO(data))
+            if extra_files:
+                for rel, data in extra_files.items():
+                    ti = tarfile.TarInfo(rel)
+                    ti.size = len(data)
+                    ti.mode = 0o555
+                    tf.addfile(ti, io.BytesIO(data))
+        return buf.getvalue()
+
+    def test_pinned_sdk_runtime_suite_and_54564_actual_count_scaled_mock_overhead(self):
+        if shutil.which("docker") is None:
+            self.skipTest("docker not available")
+
+        # Driver inside pinned public.ecr.aws/lambda/python:3.12 container:
+        # 1) Runs SDKStubberValidationTests + VersionedHTTPMockS3Tests (including >64MiB HTTP emulator)
+        # 2) Runs actual observed-count-scaled (54,564 files across 17 PVC dirs) staging + persistent boto3
+        #    upload (cold Run 1 + warm incremental Run 2) inside read-only container with 1 CPU / 1GiB RAM,
+        #    measuring process/SDK overhead & memory/tmpfs bounds (explicitly NOT real WAN/S3 network proof).
+        driver = f"""
+import importlib.util, json, os, resource, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
+from pathlib import Path
+
+sys.path.insert(0, "/tmp/stage/kubernetes/apps/backups/scripts")
+import pvc_backup
+import s3_upload
+
+spec = importlib.util.spec_from_file_location("tb", "/tmp/stage/tests/test_pvc_backup.py")
+tb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tb)
+
+# Part 1: Actual boto3 1.43.127 SDK models + >64MiB HTTP emulator + 412/version mismatch tests
+suite = unittest.TestSuite([
+    unittest.defaultTestLoader.loadTestsFromTestCase(tb.SDKStubberValidationTests),
+    unittest.defaultTestLoader.loadTestsFromTestCase(tb.VersionedHTTPMockS3Tests),
+])
+res = unittest.TextTestRunner(verbosity=2).run(suite)
+if not res.wasSuccessful():
+    sys.exit(1)
+
+# Part 2: Actual observed-count-scaled (54,564 files) mock process overhead & resource bounds
+counts = {json.dumps(OBSERVED_LIVE_FILE_COUNTS)}
+srv, state, endpoint = tb.start_mock_s3()
+try:
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        root = Path(td)
+        pvcs = root / "pvcs"
+        created_total = 0
+        for pvc, count in counts.items():
+            pdir = pvcs / pvc
+            pdir.mkdir(parents=True, exist_ok=True)
+            for i in range(count):
+                sub = pdir / f"b-{{i // 1000:02d}}"
+                sub.mkdir(exist_ok=True)
+                (sub / f"f-{{i:05d}}.dat").write_bytes(f"{{pvc}}-{{i}}".encode())
+                created_total += 1
+
+        # Add valid app-exported snapshots for HA/Radarr/Sonarr/Jellyfin; leave frigate/grafana/sabnzbd missing
+        ha_db = root / "ha.db"
+        tb._create_sqlite_db(ha_db, table="states", rows=[(1, "ROW1")])
+        tb._build_ha_tar(pvcs / "home-assistant-config/backups/Custom_backup_1.tar", ha_db)
+        rad_db = root / "rad.db"
+        tb._create_sqlite_db(rad_db, table="Movies", rows=[(1, "M1")])
+        tb._build_zip(pvcs / "radarr-config/Backups/scheduled/radarr_backup_1.zip", {{"radarr.db": rad_db.read_bytes(), "INFO": b"v6"}})
+        tb._build_zip(pvcs / "sonarr-config/Backups/scheduled/sonarr_backup_1.zip", {{"config.xml": b"<Config/>", "INFO": b"v4"}})
+        jf_db = root / "jf.db"
+        tb._create_sqlite_db(jf_db, table="TypedBaseItems", rows=[(1, "J1")])
+        (pvcs / "jellyfin-config/backups/2026-12-19T233000Z").mkdir(parents=True)
+        shutil.copy2(jf_db, pvcs / "jellyfin-config/backups/2026-12-19T233000Z/jellyfin.db")
+
+        env = os.environ.copy()
+        env.update({{
+            "AWS_ACCESS_KEY_ID": "test-ak",
+            "AWS_SECRET_ACCESS_KEY": "test-sk",
+            "AWS_DEFAULT_REGION": "eu-north-1",
+            "AWS_ENDPOINT_URL_S3": endpoint,
+            "S3_BUCKET": "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs",
+            "S3_HEAD_CONCURRENCY": "8",
+            "S3_UPLOAD_CONCURRENCY": "2",
+            "S3_MAX_BANDWIDTH": "0",
+            "S3_DEADLINE_SECONDS": "3300",
+            "PVCS_ROOT": str(pvcs),
+            "TMPDIR": "/tmp",
+            "HOME": "/tmp",
+        }})
+
+        # Cold scaled run
+        st1 = root / "staging1"
+        t0 = time.monotonic()
+        m1 = pvc_backup.stage_backups(pvcs, st1, run_id="20261219T120000Z-scale1", now_ts=1797681600.0)
+        t_stage1 = time.monotonic() - t0
+        env["STAGING_DIR"] = str(st1)
+        t1 = time.monotonic()
+        r1 = subprocess.run(["/bin/bash", "/tmp/stage/kubernetes/apps/backups/scripts/run_backup.sh"], env=env, capture_output=True, text=True)
+        t_up1 = time.monotonic() - t1
+        heads1 = len(state.head_calls)
+        puts1 = len(state.put_calls)
+
+        # Warm incremental run (blobs already exist -> HEAD dedup only)
+        state.head_calls.clear()
+        state.put_calls.clear()
+        st2 = root / "staging2"
+        t2 = time.monotonic()
+        m2 = pvc_backup.stage_backups(pvcs, st2, run_id="20261219T130000Z-scale2", now_ts=1797685200.0)
+        t_stage2 = time.monotonic() - t2
+        env["STAGING_DIR"] = str(st2)
+        t3 = time.monotonic()
+        r2 = subprocess.run(["/bin/bash", "/tmp/stage/kubernetes/apps/backups/scripts/run_backup.sh"], env=env, capture_output=True, text=True)
+        t_up2 = time.monotonic() - t3
+        heads2 = len(state.head_calls)
+        puts2 = len(state.put_calls)
+
+        # Check peak child RSS (KB) and staging size
+        peak_rss_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        staging_bytes = sum(p.stat().st_size for p in st1.rglob("*") if p.is_file())
+
+        report = {{
+            "created_non_db_files": created_total,
+            "stage1_sec": round(t_stage1, 3),
+            "upload1_sec": round(t_up1, 3),
+            "upload1_rc": r1.returncode,
+            "heads1": heads1,
+            "puts1": puts1,
+            "stage2_sec": round(t_stage2, 3),
+            "upload2_sec": round(t_up2, 3),
+            "upload2_rc": r2.returncode,
+            "heads2": heads2,
+            "puts2": puts2,
+            "peak_child_rss_mib": round(peak_rss_kb / 1024.0, 2),
+            "staging_mib": round(staging_bytes / (1024 * 1024), 2),
+            "delete_calls": len(state.delete_calls),
+            "note": "Local HTTP mock process/SDK overhead only; NOT real WAN/S3 network proof.",
+        }}
+        print("SCALE_REPORT=" + json.dumps(report, sort_keys=True))
+        assert created_total == 54564
+        assert r1.returncode == 1  # explicit partial failure due to 3 missing exporters
+        assert r2.returncode == 1
+        assert len(state.delete_calls) == 0
+        assert puts2 < puts1
+        assert (t_stage1 + t_up1) < 600.0
+        assert (t_stage2 + t_up2) < 300.0
+        assert peak_rss_kb < 512 * 1024
+finally:
+    srv.shutdown()
+"""
+        tar_bytes = self._build_stage_tar({"driver.py": driver.encode("utf-8")})
+        res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--read-only",
+                "--user",
+                "1000:1000",
+                "--cap-drop=ALL",
+                "--memory=1g",
+                "--cpus=1",
+                "--tmpfs",
+                "/tmp:rw,nosuid,size=768m",
+                "-e",
+                "HOME=/tmp",
+                "--entrypoint",
+                "/bin/sh",
+                PINNED_SDK_IMAGE,
+                "-ec",
+                '/var/lang/bin/python3 -c "import io,sys,tarfile; tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())).extractall(\'/tmp/stage\')" '
+                "&& /var/lang/bin/python3 /tmp/stage/driver.py",
+            ],
+            input=tar_bytes,
+            capture_output=True,
+        )
+        out = res.stdout.decode("utf-8", "replace")
+        err = res.stderr.decode("utf-8", "replace")
+        self.assertEqual(res.returncode, 0, out + "\n" + err)
+        m = re.search(r"SCALE_REPORT=(\{.*\})", out)
+        self.assertIsNotNone(m, out)
+        assert m is not None
+        print(f"\n[54564-actual-count-scaled-local-mock] {m.group(1)}")
+
+    def test_pinned_frigate_container_vec0_compatibility(self):
+        if shutil.which("docker") is None:
+            self.skipTest("docker not available")
+        tar_bytes = self._build_stage_tar()
+        res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--read-only",
+                "--user",
+                "1000:1000",
+                "--cap-drop=ALL",
+                "--memory=512m",
+                "--cpus=1",
+                "--tmpfs",
+                "/tmp:rw,nosuid,size=256m",
+                "-e",
+                "REQUIRE_VEC0_TESTS=1",
+                "--entrypoint",
+                "/bin/sh",
+                PINNED_FRIGATE_IMAGE,
+                "-ec",
+                'python3 -c "import io,sys,tarfile; tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())).extractall(\'/tmp/stage\')" '
+                "&& cd /tmp/stage && python3 -m unittest tests/test_pvc_backup.py -k ConcurrentWalAndStagingTests -v",
+            ],
+            input=tar_bytes,
+            capture_output=True,
+        )
+        out = res.stdout.decode("utf-8", "replace")
+        err = res.stderr.decode("utf-8", "replace")
+        self.assertEqual(res.returncode, 0, out + "\n" + err)
 
 
 if __name__ == "__main__":

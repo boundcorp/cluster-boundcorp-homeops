@@ -18,15 +18,19 @@ spec:
       enableServiceLinks: false
       initContainers:
         - name: download-snapshot
-          image: amazon/aws-cli:2.37.8@sha256:420ab345e847291b541b45d989535f55bcff957c27fa1100fae4aa233e86398c
+          image: public.ecr.aws/lambda/python:3.12@sha256:9935ca3dbb043ffd9655914870cb24ee6700649cb69782761c630a5c4d490eb6
           envFrom:
             - secretRef:
                 name: pvc-backup-s3
           env:
             - name: TMPDIR
               value: /tmp
+            - name: HOME
+              value: /tmp
             - name: AWS_DEFAULT_REGION
               value: eu-north-1
+            - name: AWS_MAX_ATTEMPTS
+              value: "5"
             - name: SET_PREFIX
               value: "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/REPLACE_DATE/REPLACE_RUN_ID"
             - name: MANIFEST_VERSION_ID
@@ -36,11 +40,13 @@ spec:
             - name: PVC_NAME
               value: "home-assistant-config"
           command:
-            - /usr/bin/python3
+            - /var/lang/bin/python3
             - -c
             - |
-              import hashlib, json, os, re, subprocess
+              import os, re, sys
+              sys.path.insert(0, "/scripts")
               from pathlib import Path
+              import restore_verify
 
               set_prefix = os.environ["SET_PREFIX"].rstrip("/")
               rel = os.environ["SNAPSHOT_RELPATH"]
@@ -54,54 +60,16 @@ spec:
               if not set_prefix.startswith("s3://") or "REPLACE_" in set_prefix or "REPLACE_" in rel:
                   raise SystemExit("ERROR: SET_PREFIX and SNAPSHOT_RELPATH placeholders must be replaced")
 
-              bucket, prefix = set_prefix[5:].split("/", 1)
-              set_dir = Path("/scratch/set")
-              set_dir.mkdir(parents=True, exist_ok=True)
+              Path("/scratch").mkdir(parents=True, exist_ok=True)
               os.chmod("/scratch", 0o700)
-              os.chmod(set_dir, 0o700)
-
-              manifest_path = set_dir / "manifest.json"
-              m_cmd = [
-                  "aws", "s3api", "get-object",
-                  "--bucket", bucket,
-                  "--key", f"{prefix}/manifest.json",
-                  "--checksum-mode", "ENABLED",
-              ]
-              if m_vid and not m_vid.startswith("REPLACE_"):
-                  m_cmd.extend(["--version-id", m_vid])
-              m_cmd.extend([str(manifest_path), "--output", "json"])
-              m_resp = json.loads(subprocess.check_output(m_cmd, text=True))
-              if m_vid and not m_vid.startswith("REPLACE_") and m_resp.get("VersionId") != m_vid:
-                  raise SystemExit(f"ERROR: manifest VersionId mismatch: {m_resp.get('VersionId')!r}")
-
-              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-              snap = manifest["pvcs"][pvc]["snapshot"]
-              if snap["staged_relpath"] != rel:
-                  raise SystemExit(f"ERROR: Manifest staged_relpath {snap['staged_relpath']!r} != {rel!r}")
-              s3_vid = str(snap.get("s3_version_id") or "").strip()
-              if not s3_vid:
-                  raise SystemExit("ERROR: Manifest snapshot missing required s3_version_id")
-              snap_key = f"{prefix}/{rel}"
-              if snap.get("s3_key") and snap["s3_key"] != snap_key:
-                  raise SystemExit(f"ERROR: Manifest s3_key {snap['s3_key']!r} != {snap_key!r}")
-
-              dest = set_dir / rel
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              s_resp = json.loads(subprocess.check_output([
-                  "aws", "s3api", "get-object",
-                  "--bucket", bucket,
-                  "--key", snap_key,
-                  "--version-id", s3_vid,
-                  "--checksum-mode", "ENABLED",
-                  str(dest),
-                  "--output", "json",
-              ], text=True))
-              if s_resp.get("VersionId") != s3_vid:
-                  raise SystemExit(f"ERROR: Snapshot VersionId mismatch: {s_resp.get('VersionId')!r} != {s3_vid!r}")
-              actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
-              actual_len = dest.stat().st_size
-              if actual_len != int(snap["bytes"]) or actual_sha != snap["sha256"]:
-                  raise SystemExit("ERROR: Snapshot size/SHA-256 mismatch against manifest")
+              info = restore_verify.download_snapshot_set(
+                  pvc_name=pvc,
+                  set_prefix=set_prefix,
+                  scratch_set_dir=Path("/scratch/set"),
+                  manifest_version_id=(m_vid if m_vid and not m_vid.startswith("REPLACE_") else None),
+                  expected_relpath=rel,
+              )
+              print(f"Downloaded pinned snapshot: {info['s3_key']} version={info['s3_version_id']} bytes={info['bytes']}")
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -117,6 +85,9 @@ spec:
               cpu: 500m
               memory: 512Mi
           volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
             - name: scratch
               mountPath: /scratch
             - name: tmp

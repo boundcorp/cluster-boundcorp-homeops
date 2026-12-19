@@ -10,7 +10,9 @@ set +u
 [ -n "$RUN_DATE" ] || RUN_DATE=""
 [ -n "$RUN_ID" ] || RUN_ID=""
 [ -n "$STAGE_ERRORS" ] || STAGE_ERRORS=0
+[ -n "$HOME" ] || HOME=/tmp
 set -u
+export HOME
 
 if [ -f "$STAGING_DIR/run.env" ]; then
   # shellcheck disable=SC1091
@@ -28,9 +30,15 @@ if [ ! -f "$STAGING_DIR/manifest.json" ] || [ ! -f "$STAGING_DIR/sync-pvcs.txt" 
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-PYTHON_BIN=/usr/bin/python3
-if [ ! -x "$PYTHON_BIN" ]; then
+if [ -x /var/lang/bin/python3 ]; then
+  PYTHON_BIN=/var/lang/bin/python3
+elif command -v python3 >/dev/null 2>&1; then
   PYTHON_BIN=$(command -v python3)
+elif [ -x /usr/bin/python3 ]; then
+  PYTHON_BIN=/usr/bin/python3
+else
+  echo "ERROR: python3 not found" >&2
+  exit 2
 fi
 
 echo "=== HomeOps PVC Backup Upload - run_id=$RUN_ID date=$RUN_DATE stage_errors=$STAGE_ERRORS ==="
