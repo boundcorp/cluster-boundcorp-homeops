@@ -1,0 +1,118 @@
+---
+# Manual one-shot isolated restore verification template (NOT included in kustomization.yaml).
+# Review deployment plan before running; replace SET_PREFIX, SNAPSHOT_RELPATH, and PVC_NAME explicitly.
+# Scratch files in the isolated pod are never connected to production apps or live PVCs.
+# ttlSecondsAfterFinished is intentionally omitted so restored scratch artifacts are retained without autodeletion.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pvc-restore-check-manual
+  namespace: backups
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      initContainers:
+        - name: download-snapshot
+          image: amazon/aws-cli:2.15.0@sha256:e2a778146a45cb7cdcc55e3051c0de38ea9f180ed88383447f7ead6b0ba5e9a4
+          envFrom:
+            - secretRef:
+                name: pvc-backup-s3
+          env:
+            - name: AWS_DEFAULT_REGION
+              value: eu-north-1
+            - name: SET_PREFIX
+              value: "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/REPLACE_DATE/REPLACE_RUN_ID"
+            - name: SNAPSHOT_RELPATH
+              value: "snapshots/home-assistant-config/REPLACE_ARCHIVE_NAME"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              case "$SNAPSHOT_RELPATH" in
+                /*|*..*|*\\*|""|*[!A-Za-z0-9_./-]*)
+                  echo "ERROR: Unsafe SNAPSHOT_RELPATH: $SNAPSHOT_RELPATH" >&2
+                  exit 2
+                  ;;
+                snapshots/*/*) ;;
+                *)
+                  echo "ERROR: SNAPSHOT_RELPATH must reside under snapshots/<pvc>/: $SNAPSHOT_RELPATH" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p /scratch/set/downloaded
+              chmod 0700 /scratch /scratch/set /scratch/set/downloaded
+              aws s3 cp "$SET_PREFIX/manifest.json" /scratch/set/manifest.json --only-show-errors
+              SNAP_DIR=$(dirname "$SNAPSHOT_RELPATH")
+              mkdir -p "/scratch/set/$SNAP_DIR"
+              aws s3 cp "$SET_PREFIX/$SNAPSHOT_RELPATH" "/scratch/set/$SNAPSHOT_RELPATH" --only-show-errors
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: verify-restore
+          image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+          env:
+            - name: PVC_NAME
+              value: "home-assistant-config"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              python3 /scripts/restore_verify.py \
+                --pvc "$PVC_NAME" \
+                --local-set-dir /scratch/set \
+                --scratch-dir /scratch/verified
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: pvc-backup-scripts
+            defaultMode: 0555
+        - name: scratch
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi

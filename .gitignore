@@ -11,7 +11,7 @@ kubeconfig
 *.key
 # Backups and secrets
 .backups/
-backups/
+/backups/
 *.pem
 *.ppk
 id_ssh-*
