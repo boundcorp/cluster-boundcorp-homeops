@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -53,6 +54,7 @@ class PvcPolicy:
     max_age_hours: float = 36.0
     exclude_patterns: tuple[str, ...] = ()
     expected_live_dbs: tuple[str, ...] = ()
+    require_vec0: bool = False
     note: str = ""
 
 
@@ -79,10 +81,11 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("frigate.db", "backup.db"),
+        require_vec0=True,
         note=(
-            "Frigate 0.18.2 runs SqliteVecQueueDatabase (WAL + vec0) on nova NFSv4.2 without a "
-            "built-in backup API. Raw copy and readOnly/cross-node/immutable=1 reads are unsafe; "
-            "requires app-side snapshot export to /data/backups/frigate-*.db."
+            "Frigate 0.18.2 runs SqliteVecQueueDatabase (WAL + vec0) on nova NFSv4.2 (local_lock=none) "
+            "without a built-in DB backup API. Raw copy and readOnly/cross-node/immutable=1 reads are unsafe; "
+            "requires app-supported consistent snapshot export to /data/backups/frigate-*.db."
         ),
     ),
     "grafana": PvcPolicy(
@@ -161,8 +164,9 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("admin/history1.db",),
         note=(
-            "SABnzbd uses SQLite rollback-journal admin/history1.db on NFSv4.2 without node pinning "
-            "or a DB backup API. Requires safe app-supported snapshot export to admin/backups/history1-*.db."
+            "SABnzbd 5.1.3 runs rollback-journal admin/history1.db on NFSv4.2 (local_lock=none) without "
+            "node pinning; create_config_backup reads history1.db via raw open(..., 'rb') without DB_LOCK "
+            "or sqlite3.backup(). Requires safe consistent snapshot export to admin/backups/history1-*.db."
         ),
     ),
     "satisfactory-backups": PvcPolicy(
@@ -268,11 +272,41 @@ def _is_safe_regular_file(root: Path, path: Path) -> bool:
     return path.is_file() and path.resolve().is_relative_to(root.resolve())
 
 
-def verify_sqlite_offline(db_path: Path) -> dict[str, object]:
+def _resolve_vec0_path(vec_ext_path: str | None = None) -> str | None:
+    """Locate an installed pinned sqlite-vec (vec0) loadable extension without downloading."""
+    explicit = vec_ext_path or os.environ.get("SQLITE_VEC_PATH")
+    if explicit is not None:
+        p = Path(explicit)
+        if p.is_file() or p.with_suffix(".so").is_file():
+            return str(p)
+        raise ValueError(f"Configured vec0 extension path does not exist: {explicit!r}")
+
+    pinned_frigate_vec0 = Path("/usr/local/lib/vec0.so")
+    if pinned_frigate_vec0.is_file():
+        return "/usr/local/lib/vec0"
+
+    try:
+        import sqlite_vec  # type: ignore[import-not-found]
+
+        candidate = Path(sqlite_vec.loadable_path())
+        if candidate.is_file() or candidate.with_suffix(".so").is_file():
+            return str(candidate)
+    except ImportError:
+        pass
+    return None
+
+
+def verify_sqlite_offline(
+    db_path: Path,
+    require_vec0: bool = False,
+    vec_ext_path: str | None = None,
+) -> dict[str, object]:
     """Verify an offline SQLite file and return schema table names and row counts only.
 
     Never reads or returns row contents. Opens strictly with ?mode=ro on an
-    offline scratch file that has no live WAL/SHM writers.
+    offline scratch file that has no live WAL/SHM writers. Automatically loads
+    the pinned vec0 extension when vec0 virtual tables exist or require_vec0 is
+    set, and fails closed if the extension is missing.
     """
     if not db_path.is_file():
         raise ValueError(f"Missing SQLite file: {db_path}")
@@ -287,6 +321,33 @@ def verify_sqlite_offline(db_path: Path) -> dict[str, object]:
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
+        table_rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+            "ORDER BY name;"
+        ).fetchall()
+        tables = [row[0] for row in table_rows]
+        vec0_tables = [
+            name
+            for name, sql in table_rows
+            if sql and re.search(r"\bUSING\s+vec0\b", sql, re.IGNORECASE)
+        ]
+
+        vec0_version: str | None = None
+        if vec0_tables or require_vec0:
+            ext_path = _resolve_vec0_path(vec_ext_path)
+            if not ext_path:
+                raise ValueError(
+                    f"SQLite database {db_path.name} requires vec0 extension (tables={vec0_tables}), "
+                    "which is unavailable in this verifier runtime"
+                )
+            conn.enable_load_extension(True)
+            try:
+                conn.load_extension(ext_path)
+            finally:
+                conn.enable_load_extension(False)
+            vec0_version = str(conn.execute("SELECT vec_version();").fetchone()[0])
+
         integrity = [row[0] for row in conn.execute("PRAGMA integrity_check;").fetchall()]
         if integrity != ["ok"]:
             raise ValueError(f"SQLite integrity_check failed for {db_path.name}: {integrity}")
@@ -294,29 +355,32 @@ def verify_sqlite_offline(db_path: Path) -> dict[str, object]:
         if quick != ["ok"]:
             raise ValueError(f"SQLite quick_check failed for {db_path.name}: {quick}")
 
-        tables = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                "ORDER BY name;"
-            ).fetchall()
-        ]
         table_counts: dict[str, int] = {}
         for table in tables:
             escaped = table.replace('"', '""')
             count = conn.execute(f'SELECT COUNT(*) FROM "{escaped}";').fetchone()[0]
             table_counts[table] = int(count)
+            if table in vec0_tables:
+                # Decode virtual-table vector blobs without retaining/returning row contents.
+                cur = conn.execute(f'SELECT * FROM "{escaped}";')
+                while cur.fetchmany(256):
+                    pass
+    except sqlite3.Error as exc:
+        raise ValueError(f"SQLite verification failed for {db_path.name}: {exc}") from exc
     finally:
         conn.close()
 
-    return {
+    result: dict[str, object] = {
         "db_bytes": size,
         "integrity_check": "ok",
         "quick_check": "ok",
         "table_count": len(tables),
         "tables": table_counts,
     }
+    if vec0_tables or require_vec0:
+        result["vec0_tables"] = vec0_tables
+        result["vec0_version"] = vec0_version
+    return result
 
 
 def _find_unexpected_sqlite_files(root: Path, exclude_patterns: tuple[str, ...]) -> list[str]:
@@ -542,7 +606,7 @@ def stage_backups(
                 elif policy.strategy in ("app_export_dir_sqlite", "app_export_sqlite"):
                     offline_copy = scratch / candidate.name
                     shutil.copy2(candidate, offline_copy)
-                    db_info = verify_sqlite_offline(offline_copy)
+                    db_info = verify_sqlite_offline(offline_copy, require_vec0=policy.require_vec0)
                     rel_under_pvc = candidate.relative_to(pvc_dir).as_posix()
                     staged = _stage_artifact(candidate, snapshots_dir / name, rel_name=rel_under_pvc)
                     # Stage companion config snapshot files from the same snapshot directory if present
@@ -595,6 +659,14 @@ def stage_backups(
         "upload_status": "pending",
         "upload_errors": 0,
         "upload_failed_pvcs": [],
+        "retention": {
+            "bucket_versioning": "enabled",
+            "bucket_lifecycle_noncurrent_days": 30,
+            "immutable_keys": True,
+            "snapshots_key_mode": "run_addressed_if_none_match",
+            "non_db_files_key_mode": "content_addressed_sha256_if_none_match",
+            "latest_complete_pointer_mutable": True,
+        },
         "errors": errors,
         "unexported_sqlite_stores": unexported_stores,
         "pvcs": pvc_records,

@@ -1,6 +1,6 @@
 ---
 # Manual one-shot isolated restore verification template (NOT included in kustomization.yaml).
-# Review deployment plan before running; replace SET_PREFIX, SNAPSHOT_RELPATH, and PVC_NAME explicitly.
+# Review deployment plan before running; replace SET_PREFIX, SNAPSHOT_RELPATH, PVC_NAME, and optional MANIFEST_VERSION_ID.
 # Scratch files in the isolated pod are never connected to production apps or live PVCs.
 # ttlSecondsAfterFinished is intentionally omitted so restored scratch artifacts are retained without autodeletion.
 apiVersion: batch/v1
@@ -18,38 +18,90 @@ spec:
       enableServiceLinks: false
       initContainers:
         - name: download-snapshot
-          image: amazon/aws-cli:2.15.0@sha256:e2a778146a45cb7cdcc55e3051c0de38ea9f180ed88383447f7ead6b0ba5e9a4
+          image: amazon/aws-cli:2.37.8@sha256:420ab345e847291b541b45d989535f55bcff957c27fa1100fae4aa233e86398c
           envFrom:
             - secretRef:
                 name: pvc-backup-s3
           env:
+            - name: TMPDIR
+              value: /tmp
             - name: AWS_DEFAULT_REGION
               value: eu-north-1
             - name: SET_PREFIX
               value: "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/REPLACE_DATE/REPLACE_RUN_ID"
+            - name: MANIFEST_VERSION_ID
+              value: ""
             - name: SNAPSHOT_RELPATH
               value: "snapshots/home-assistant-config/REPLACE_ARCHIVE_NAME"
+            - name: PVC_NAME
+              value: "home-assistant-config"
           command:
-            - /bin/bash
-            - -ec
+            - /usr/bin/python3
+            - -c
             - |
-              case "$SNAPSHOT_RELPATH" in
-                /*|*..*|*\\*|""|*[!A-Za-z0-9_./-]*)
-                  echo "ERROR: Unsafe SNAPSHOT_RELPATH: $SNAPSHOT_RELPATH" >&2
-                  exit 2
-                  ;;
-                snapshots/*/*) ;;
-                *)
-                  echo "ERROR: SNAPSHOT_RELPATH must reside under snapshots/<pvc>/: $SNAPSHOT_RELPATH" >&2
-                  exit 2
-                  ;;
-              esac
-              mkdir -p /scratch/set/downloaded
-              chmod 0700 /scratch /scratch/set /scratch/set/downloaded
-              aws s3 cp "$SET_PREFIX/manifest.json" /scratch/set/manifest.json --only-show-errors
-              SNAP_DIR=$(dirname "$SNAPSHOT_RELPATH")
-              mkdir -p "/scratch/set/$SNAP_DIR"
-              aws s3 cp "$SET_PREFIX/$SNAPSHOT_RELPATH" "/scratch/set/$SNAPSHOT_RELPATH" --only-show-errors
+              import hashlib, json, os, re, subprocess
+              from pathlib import Path
+
+              set_prefix = os.environ["SET_PREFIX"].rstrip("/")
+              rel = os.environ["SNAPSHOT_RELPATH"]
+              pvc = os.environ["PVC_NAME"]
+              m_vid = os.environ.get("MANIFEST_VERSION_ID", "").strip()
+
+              if not rel.startswith(f"snapshots/{pvc}/") or ".." in rel or "\\" in rel or rel.startswith("/"):
+                  raise SystemExit(f"ERROR: Unsafe SNAPSHOT_RELPATH: {rel!r}")
+              if not re.fullmatch(r"[A-Za-z0-9_./-]+", rel):
+                  raise SystemExit(f"ERROR: Invalid characters in SNAPSHOT_RELPATH: {rel!r}")
+              if not set_prefix.startswith("s3://") or "REPLACE_" in set_prefix or "REPLACE_" in rel:
+                  raise SystemExit("ERROR: SET_PREFIX and SNAPSHOT_RELPATH placeholders must be replaced")
+
+              bucket, prefix = set_prefix[5:].split("/", 1)
+              set_dir = Path("/scratch/set")
+              set_dir.mkdir(parents=True, exist_ok=True)
+              os.chmod("/scratch", 0o700)
+              os.chmod(set_dir, 0o700)
+
+              manifest_path = set_dir / "manifest.json"
+              m_cmd = [
+                  "aws", "s3api", "get-object",
+                  "--bucket", bucket,
+                  "--key", f"{prefix}/manifest.json",
+                  "--checksum-mode", "ENABLED",
+              ]
+              if m_vid and not m_vid.startswith("REPLACE_"):
+                  m_cmd.extend(["--version-id", m_vid])
+              m_cmd.extend([str(manifest_path), "--output", "json"])
+              m_resp = json.loads(subprocess.check_output(m_cmd, text=True))
+              if m_vid and not m_vid.startswith("REPLACE_") and m_resp.get("VersionId") != m_vid:
+                  raise SystemExit(f"ERROR: manifest VersionId mismatch: {m_resp.get('VersionId')!r}")
+
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              snap = manifest["pvcs"][pvc]["snapshot"]
+              if snap["staged_relpath"] != rel:
+                  raise SystemExit(f"ERROR: Manifest staged_relpath {snap['staged_relpath']!r} != {rel!r}")
+              s3_vid = str(snap.get("s3_version_id") or "").strip()
+              if not s3_vid:
+                  raise SystemExit("ERROR: Manifest snapshot missing required s3_version_id")
+              snap_key = f"{prefix}/{rel}"
+              if snap.get("s3_key") and snap["s3_key"] != snap_key:
+                  raise SystemExit(f"ERROR: Manifest s3_key {snap['s3_key']!r} != {snap_key!r}")
+
+              dest = set_dir / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              s_resp = json.loads(subprocess.check_output([
+                  "aws", "s3api", "get-object",
+                  "--bucket", bucket,
+                  "--key", snap_key,
+                  "--version-id", s3_vid,
+                  "--checksum-mode", "ENABLED",
+                  str(dest),
+                  "--output", "json",
+              ], text=True))
+              if s_resp.get("VersionId") != s3_vid:
+                  raise SystemExit(f"ERROR: Snapshot VersionId mismatch: {s_resp.get('VersionId')!r} != {s3_vid!r}")
+              actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+              actual_len = dest.stat().st_size
+              if actual_len != int(snap["bytes"]) or actual_sha != snap["sha256"]:
+                  raise SystemExit("ERROR: Snapshot size/SHA-256 mismatch against manifest")
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -71,8 +123,10 @@ spec:
               mountPath: /tmp
       containers:
         - name: verify-restore
-          image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+          image: ghcr.io/blakeblackshear/frigate:0.18.2@sha256:fd60f99ffd4eb6c42360ed4e14953e270586f239309ab3983e55b2e97ffac09a
           env:
+            - name: TMPDIR
+              value: /tmp
             - name: PVC_NAME
               value: "home-assistant-config"
           command:

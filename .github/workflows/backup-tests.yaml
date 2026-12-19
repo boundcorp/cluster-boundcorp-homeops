@@ -21,5 +21,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install PyYAML Jinja2
+      - run: python -m pip install PyYAML Jinja2 sqlite-vec
       - run: python -m unittest discover -s tests -v

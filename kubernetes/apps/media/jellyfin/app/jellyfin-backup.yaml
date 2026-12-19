@@ -83,7 +83,13 @@ spec:
                   cfg_src = Path("/config/config")
                   cfg_dst = backup_dir / "config"
                   if cfg_src.is_dir():
-                      shutil.copytree(cfg_src, cfg_dst, symlinks=False, dirs_exist_ok=True)
+                      shutil.copytree(
+                          cfg_src,
+                          cfg_dst,
+                          symlinks=False,
+                          ignore=lambda d, names: [n for n in names if (Path(d) / n).is_symlink()],
+                          dirs_exist_ok=True,
+                      )
               securityContext:
                 runAsUser: 568
                 runAsGroup: 568

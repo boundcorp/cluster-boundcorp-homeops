@@ -15,6 +15,7 @@ configMapGenerator:
     files:
       - pvc_backup.py=scripts/pvc_backup.py
       - restore_verify.py=scripts/restore_verify.py
+      - s3_upload.py=scripts/s3_upload.py
       - run_backup.sh=scripts/run_backup.sh
 generatorOptions:
   disableNameSuffixHash: true
