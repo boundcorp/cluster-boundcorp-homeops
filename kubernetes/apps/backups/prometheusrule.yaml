@@ -1,0 +1,39 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: homeops-backup-alerts
+  namespace: backups
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homeops-pvc-backup
+      rules:
+        - alert: PvcBackupPodFailed
+          expr: |
+            kube_pod_status_phase{namespace="backups", pod=~"pvc-backup-.*", phase="Failed"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PVC backup pod failed (even if retry succeeded): {{ $labels.pod }}"
+            description: "Pod backups/{{ $labels.pod }} entered Failed phase. Inspect pod logs and S3 run manifest even when a subsequent backoffLimit retry completed."
+        - alert: PvcBackupJobFailed
+          expr: |
+            kube_job_failed{namespace="backups", job_name=~"pvc-backup-.*"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PVC backup job failed: {{ $labels.job_name }}"
+            description: "CronJob backups/pvc-backup job {{ $labels.job_name }} failed after retries."
+        - alert: PvcBackupStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="backups", cronjob="pvc-backup"}) > 36 * 3600
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PVC backup is stale (>36h since last successful run)"
+            description: "CronJob backups/pvc-backup has not completed successfully in more than 36 hours."
