@@ -32,9 +32,12 @@ One-time manual steps that are NOT in git (live only on the HA PVC `.storage`/co
   ```bash
   mkdir -p .washer-private
   KUBECONFIG="$HOME/.kube/clusters/home" kubectl --context home -n home exec -i \
-    home-assistant-6d8b9cd4cd-ptdvn -- python3 - --gzip < docs/washer/export_recorder_trace.py \
+    deploy/home-assistant -- python3 - --gzip < docs/washer/export_recorder_trace.py \
     > .washer-private/washer_recorder_trace.csv.gz
+  # Optional bounded UTC window (e.g. 2026-12-21 01:30..06:00Z):
+  #   ... python3 - --gzip --start-utc 2026-12-21T01:30:00Z --end-utc 2026-12-21T06:00:00Z < docs/washer/export_recorder_trace.py
   .venv/bin/python docs/washer/replay_recorder.py \
+    --input .washer-private/washer_recorder_trace.csv.gz \
     --output docs/washer/verification/replay-summary.txt
   ```
 - **Sanitized read-only live HA state check** (`docs/washer/check_live_ha_states.py`):
@@ -45,18 +48,36 @@ One-time manual steps that are NOT in git (live only on the HA PVC `.storage`/co
   ```
 - **Committed non-secret verification artifacts**:
   - Real replay aggregate summary: [replay-summary.txt](verification/replay-summary.txt)
+  - Non-secret real-derived regression curves (Load 1, Load 2 continuous across HA restart, pre/post-OTA elevated idle/dryer, 1.32g idle bump): [washer_real_derived_cycles.json](../../tests/fixtures/washer_real_derived_cycles.json)
   - Ephemeral pod compile summary & scrubbed build log (`esphome compile` `2026.10.0`, `firmware.ota.bin` `962064` bytes, `sha256=f4f17a420ffffebbe375a8308f6e39b9d88219866aaf269c0789bd2aa5773c12`): [compile-summary.txt](verification/compile-summary.txt), [compile.log](verification/compile.log)
 
 ## Replay of recorder history
-### 2026-12-10 .. 2026-12-20 (10.59 days, HA recorder)
-Bounded export of washer-only entities (`911,025` 1 s `sensor.washing_machine_vibration` rows and `183,014` 5 s `sensor.washermonitor_washing_machine_vibration_1m_mean` rows from `2026-12-10 04:12 PT` to `2026-12-20 18:25 PT`, `99.997%` at `5 s` cadence matching `send_every: 5`, including the `2026-12-19 12:40:28 PT` `unavailable` gap):
-- **Baseline drift**: idle 1-min median rose from `0.045–0.049 g` (Dec 10–16) to `0.048 g` (`p90=0.068 g`) on Dec 17, `0.071 g` on Dec 18, `0.089 g` on Dec 19, and `0.097 g` (`p90 = 0.111 g`, non-bump max `0.131 g`) on Dec 20.
-- **Non-load spikes**: `2026-12-20 06:47:22 PT` (`0.1506 g`) and `2026-12-19 12:41:15 PT` (`0.1387 g`). Both old (PR #9) and new detectors produced **0 false starts** prior to `17:37 PT` on Dec 20.
-- **2026-12-20 real load (start, mid-cycle pause, and finish timing comparison)**:
-  - Load started at `17:37:44 PT` (`0.164–0.270 g` fill/soak for 6m40s, agitation from `17:44:32 PT`, mid-cycle pause `18:03:22–18:08:22 PT` at `0.177–0.217 g`, second agitation/spin `18:08:27–18:21:12 PT`, returning `< 0.20 g` at `18:21:17 PT`).
-  - **PR #9 (live)**: latched ON `17:54:32 PT` (`+16m48s`), falsely turned OFF mid-agitation at `18:13:22 PT` (`18m50s < 1200 s` HA guard, blocked!) because `delayed_on: 600 s` ahead of `delayed_off: 600 s` prevented `18:08:27 PT` (`0.2973 g > 0.25`) from cancelling `delayed_off`, then re-latched ON at `18:18:27 PT` (with pending OFF projected `18:31:17 PT`, `12m50s < 1200 s` HA guard).
-  - **New HEAD (tuned start + restored continue `> 0.25` / off `< 0.20`)**: latched ON `17:42:42 PT` (`11m50s` earlier), cancelled `delayed_off` across the `18:03–18:08` pause when agitation resumed at `18:08:27 PT`, and projected `delayed_off` expiry at `18:31:17 PT` (`48m35s >= 1200 s` HA guard, projected `washer_finished_at = 18:21:17 PT` — only `5 s` earlier than lowered `< 0.16 g`, while keeping wider drift margin above `0.097–0.151 g` idle/bump levels; note load was still in `delayed_off` at trace export `18:25:42 PT`).
-- **Empirical coverage / uncertainty**: HA recorder retention was ~10.6 days (`2026-12-10` onward), `binary_sensor.washing_machine_running` history began `2026-12-19 12:40 PT`, and no user-annotated laundry log exists for Dec 10–19 (where max `1m_mean` was `0.151 g`); undetected lighter loads prior to Dec 10 are outside the empirical window.
+### 2026-12-11 .. 2026-12-21 (10.14 days, HA recorder)
+Bounded export of all 17 washer entities (`864,357` 1 s `sensor.washing_machine_vibration` rows and `175,130` 5 s `sensor.washermonitor_washing_machine_vibration_1m_mean` rows from `2026-12-11 04:12 PT` / `12:12Z` to `2026-12-21 07:29 PT` / `15:29Z`, `99.981%` at `5 s` cadence matching `send_every: 5`):
+- **Baseline drift & non-load spikes**: idle `1m_mean` median rose from `0.045–0.048 g` (Dec 11–17) to `0.071 g` (Dec 18), `0.089 g` (Dec 19), and `0.097 g` (Dec 20, max `0.1506 g` at `06:47:22 PT` from a 2 s `1.321 g` bump). Across all `173,463` clean non-load 5 s windows (`>= 130 s` outside Load 1/2/3), PR #17 ESP produced **0 false starts**.
+- **Corrected Dec 21 UTC timeline (Lee Dec 21 15:03 UTC)** — why both missed loads ran on OLD PR #9 firmware, not PR #17:
+  1. **Load 1 (normal, `01:40–02:20Z` / `17:40–18:20 PT` Dec 20)**: raw spikes up to `4.65 g`, mid-cycle pause `~02:04–02:08Z`. Live PR #9 firmware split it into `01:54:32Z -> 02:13:22Z` (`1130 s`) and `02:18:27Z -> 02:31:17Z` (`770 s`), both blocked by HA's then-live `1200 s` guard.
+  2. **Load 2 (delicates, `02:45–03:25Z` / `18:45–19:25 PT` Dec 20)**: raw 1 s peaks `2.0–3.4 g` (`3.408 g` max) with brief pause `~03:09–03:12Z`. **Also ran on OLD PR #9 firmware** (`ON 03:00:17Z`, HA restart `unavailable` at `03:06:22Z`, `ON 03:06:22Z -> OFF 03:19:37Z` `795 s`, `ON 03:23:32Z -> OFF 03:36:17Z` `765 s`, both blocked by HA's `900 s` guard loaded at `03:06Z`). Note `sensor.washermonitor_washer_display_state` advanced `WASHING 5m -> WASHING 6m` across `03:06:22Z`, proving the ESP stayed running continuously during HA's restart.
+  3. **PR #17 OTA (`03:48:34–03:48:42Z` / `19:48–19:49 PT` Dec 20)**: occurred ~23 min *after* Load 2 finished (`03:25Z`). The earlier audit misattributed post-OTA `03:49–04:11Z` (`1m_mean` max `0.1551 g` at `03:52:11Z`) as delicates; it was actually idle/adjacent-dryer noise (`120s_max = 0.343 g`, `0` 1 s samples `> 0.50 g`).
+  4. **Load 3 (Dec 21 morning, live PR #17 firmware + `300 s` HA guard)**: `ON 14:02:21Z -> OFF 14:49:56Z` (`47m35s` / `2855 s`), `finished_at = 14:39:56Z`, `input_boolean.needs_dryer = on` confirmed live. Post-Load 3 idle (`14:41Z+`) peaked at `1m_mean = 0.1734 g` (`14:50:56Z`) with `0` false starts.
+- **PR #17 ESP + `300 s` HA replay (and explicit `900 s` check)**:
+  - **Load 1**: `ON 01:39:42Z -> OFF 02:31:17Z` (`3095 s`, `finished_at = 02:21:17Z`) — **PASS** under `300 s` AND **PASS** under `900 s`.
+  - **Load 2 (continuous ESP across `03:06:22Z` HA restart; `25.17 s` HA-restart gap `03:05:57Z -> 03:06:22Z` annotated separately)**: `ON 02:46:22Z -> OFF 03:36:17Z` (`2995 s`, `finished_at = 03:26:17Z`) — **PASS** under `300 s` AND **PASS** under `900 s`. (Even if split naively at `03:06:22Z`, `1200 s` + `1680 s` both pass `300 s` and `900 s`.)
+  - **Load 3**: `ON 14:02:21Z -> OFF 14:49:56Z` (`2855 s`, `finished_at = 14:39:56Z`) — **PASS** under `300 s` AND **PASS** under `900 s`.
+  - **Full idle/bump/dryer history (`173,463` clean 5 s windows)**: **0 false starts**.
+
+### 120 s Rolling Raw 1 s Metrics vs Current `1m_mean` (`start_score 120 s`)
+Evaluated at `5 s` cadence over trailing `[t-119.5s, t+0.5s]` valid 1 Hz samples (`173,463` clean non-load windows `>= 130 s` outside loads, plus Load 1/2/3 agitation and quiet gaps):
+
+| Metric / Rule | Clean non-load max (10.1d) | Load 1 / 2 / 3 agitation med | Quiet-gap behavior | Load 1 / 2 / 3 ON latency (rel. to 1st `>0.45g`) | Non-load FP |
+|---|---|---|---|---|---|
+| **Current `1m_mean` (`start_score 120s`, `>=0.18`/`0.16`/`0.14g`)** | `0.1734 g` (`14:50:56Z`) | `0.971` / `0.945` / `0.878 g` | `0.174–0.214 g` med (bridged by `600s` off-delay) | `+118 s` (`01:39:42Z`) / `+117 s` (`02:46:22Z`) / `+543 s` (`14:02:21Z`) | **0** |
+| **`120s_p95 >= 0.40 g` (30 s / 6 ticks)** | `0.2790 g` (`14:52:01Z`) | `1.698` / `1.748` / `1.522 g` | `0.311–0.383 g` med | `+433 s` (`01:44:57Z`) / `+32 s` (`02:44:57Z`) / `+538 s` (`14:02:16Z`) | **0** |
+| **`120s_p90 >= 0.35 g` (30 s / 6 ticks)** | `0.2559 g` (`03:51:41Z`) | `1.563` / `1.594` / `1.357 g` | `0.275–0.347 g` med | `+433 s` (`01:44:57Z`) / `+37 s` (`02:45:02Z`) / `+538 s` (`14:02:16Z`) | **0** |
+| **`120s_cnt(>0.50 g) >= 10` (30 s / 6 ticks)** | `2` (`14:46:57Z` 2s `1.32g` bump; `0` in dryer/drift) | `84` / `75` / `83` | `0` med (drops to 0 inside pauses; bridged by `600s`) | `+438 s` (`01:45:02Z`) / `+72 s` (`02:45:37Z`) / `+538 s` (`14:02:16Z`) | **0** |
+| **`120s_max >= 1.50 g` (30 s / 6 ticks)** | `1.3210 g` (`14:46:57Z`) | `2.458` / `2.110` / `2.426 g` | Decays over 120s | `+28 s` / `+37 s` / `+28 s` (latches on single door slam) | **0** (fragile) |
+
+- **Recommendation**: **Leave `washermonitor.yaml` unchanged in PR #18** and preserve the **`300 s` HA guard** (`washer.yaml`). Current PR #17 ESPHome already achieves **3/3 load recall** (Load 1, Load 2 delicates, Load 3) and **0 observed false starts** across 10.1 days without requiring a new firmware compile/OTA. Note that `120s_max` with short (`<= 120 s`) persistence is unsuitable because any single 1 s bump creates a 120 s rolling plateau. By contrast, `120s_p95 >= 0.40 g` and `120s_cnt(>0.50 g) >= 10` provide much wider headroom over dryer/drift (`0.1734 g` `1m_mean` came within `0.0066 g` of `0.18 g` while staying at `120s_p95 <= 0.279 g` and `cnt(>0.50 g) = 0`), making `120s_cnt(>0.50 g)` or `120s_p95` a strong follow-up option if drifted idle/dryer ever triggers a false start. Do not overfit unconfirmed dryer labels or claim universal zero FP outside observed history.
 
 ### 2026-11-14 .. 2026-11-25 (scripts: `export_vib_1m.py`, `replay.py`)
 Raw 1 s vibration states 2026-11-14 .. 2026-11-25, 1-min means, same thresholds and 10 min delay:
@@ -69,12 +90,3 @@ last 72 h (from Sun 11-22 18:04): old logic = 22 ON transitions; new logic = 13 
 3. Compile and upload OTA from the `esphome` pod (`esphome run /config/washermonitor.yaml --device 10.20.30.43` or ESPHome UI).
 4. Post-OTA check: confirm `binary_sensor.washing_machine_running` publishes `off`, `number.washermonitor_washer_post_finish_lcd_hours` defaults to `12`, and `sensor.washermonitor_washer_display_state` tracks `IDLE`/`DONE`/`WASHING`/`NEEDS DRYER`.
 5. **Rollback**: `git revert <commit>` and push to `main`, wait for Flux ConfigMap reload (or restart `home/esphome` pod if needed for subPath mount update), then re-run OTA from `/config/washermonitor.yaml`.
-
-### Completed Dec 20 load verification (02:36 UTC export)
-Exact 17:35–18:35 PT trace is included in the washer-only export. New detector gives one ON segment 17:42:42–18:31:17 PT (2915 s), passing the HA guard, with finished_at 18:21:17 PT. Live old firmware produced two blocked segments (1130 s and 770 s). The 18:03:22–18:08:27 pause was ~5 minutes, not over 10; old delayed_on prevented timely cancellation of delayed_off. Live helpers confirmed the missed finish (needs_dryer off, finish timestamp stale). Replaying the corrected detector passes the finish conditions; it does not retroactively restore live HA state.
-
-### Post-OTA overnight delicates audit (2026-12-21 03:48:42Z – 13:52:29Z / Dec 20 19:48:42 PT – Dec 21 05:52:29 PT)
-- **Live firmware/config verified**: ESPHome `/config/washermonitor.yaml` (`d975eeb9...`) and HA `/config/packages/washer.yaml` (`dac6d331...`) matched PR #17 HEAD (`61d754a`); OTA reboot occurred `03:48:34Z–03:48:42Z` (`number.washermonitor_washer_post_finish_lcd_hours = 12.0` created at `03:48:42Z`).
-- **Root cause**: Across `7,237` continuous 5 s `1m_mean` samples (`0` gaps `> 7.5 s` after `03:49:11Z`) and `30,004` 1 Hz samples, `1m_mean` **never reached `0.16 g`** (`>= 0.16 g: 0 s`, max **`0.1551 g`** at `03:52:11Z` / `19:52:11 PT`, `>= 0.15 g: 30 s`, `>= 0.14 g: 95 s`, `>= 0.13 g: 500 s`). `start_score` stayed `0.0`, `binary_sensor.washing_machine_running` stayed `off`, and `automation.washer_finished` never triggered — so neither `900 s` nor `300 s` in HA was reached.
-- **Why ESPHome thresholds remain unchanged**: Elevated post-OTA windows (`W1`: `19:49:11–20:11:21 PT`, `1m_mean` med `0.1264 g`, p90 `0.1372 g`, max `0.1551 g`, 1s CV `0.443`; `W2`: `20:11:30–20:45:00 PT`, med `0.1113 g`, max `0.1309 g`) overlap in amplitude and 1 Hz statistical shape with pre-OTA `Gap 1->2` (`18:22:00–18:43:30 PT`, med `0.1201 g`, max `0.1567 g`, CV `0.448`), `Post-Load2 pre-OTA` (`19:27:00–19:48:30 PT`, med `0.1319 g`, max `0.1688 g`, CV `0.442`), and Dec 20 daytime idle (`12:00–15:00 PT`, med `0.1052 g`, max `0.1304 g`, non-load bump `0.1506 g` at `06:47:22 PT`). Per-axis `raw_accel_*` are `internal: true` and not in HA recorder. Lowering start thresholds to `<= 0.135 g` merges/extends pre-OTA loads across the `18:22–18:43 PT` gap; without user confirmation of exact delicates/dryer timing, no ESPHome amplitude threshold change is safe.
-- **HA `300 s` guard replay**: Under `HA >= 300 s` with ESPHome unchanged, Dec 11–20 `17:37 PT` idle produces `0` false starts, Dec 20 Load 1 (`17:39:42–18:31:17 PT`, `3095 s`) and Load 2 pass, and post-OTA `W1`/`W2` remain undetected (`start_score = 0.0`).
