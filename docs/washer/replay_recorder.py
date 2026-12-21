@@ -145,6 +145,10 @@ def parse_trace(path: pathlib.Path) -> dict:
         "sensor.washermonitor_washing_machine_vibration_1m_mean": [],
         "binary_sensor.washing_machine_running": [],
         "sensor.washermonitor_washer_display_state": [],
+        "input_boolean.needs_dryer": [],
+        "input_datetime.washer_finished_at": [],
+        "number.washermonitor_washer_post_finish_lcd_hours": [],
+        "automation.washer_finished_needs_dryer": [],
     }
     with open_trace(path) as f:
         reader = csv.reader(f)
@@ -398,6 +402,191 @@ def summarize_ha_finish(sim_res, *, min_run_s: float, finish_offset_s: float):
     return lines, segments
 
 
+def identify_ha_restart_transients(mean1m, running_rows, display_rows):
+    """Identify HA-only restart 'unavailable' samples on 1m_mean where the ESP stayed running.
+
+    At 2026-12-21 03:06:22Z, HA restarted while Load 2 was active: HA logged 'unavailable'
+    for <1s before immediately receiving running='on' and display='WASHING 6m' (after 'WASHING 5m').
+    Omitting these HA-only transients yields the physically continuous ESP sensor stream.
+    """
+    ha_restart_ts = []
+    for i in range(1, len(running_rows)):
+        t_prev, st_prev = running_rows[i - 1]
+        t_curr, st_curr = running_rows[i]
+        if st_prev == "unavailable" and st_curr == "on" and 0.0 <= (t_curr - t_prev) <= 2.0:
+            disp_after = [st for ts, st in display_rows if t_prev <= ts <= t_curr + 2.0 and st.startswith("WASHING ")]
+            if disp_after:
+                ha_restart_ts.append((t_prev, disp_after[0]))
+
+    filtered = []
+    annotated = []
+    for ts, v in mean1m:
+        matched = next((disp for t_r, disp in ha_restart_ts if abs(ts - t_r) <= 2.0), None)
+        if v is None and matched is not None:
+            annotated.append((ts, matched))
+        else:
+            filtered.append((ts, v))
+    return filtered, annotated
+
+
+def evaluate_120s_rolling(vib1s, mean1m_cont, params):
+    """Compare 120s rolling raw-1s p90/p95/max/count(>T) vs current 1m_mean across loads and idle."""
+    utc = datetime.timezone.utc
+
+    def _ts(y, m, d, H, M, S):
+        return datetime.datetime(y, m, d, H, M, S, tzinfo=utc).timestamp()
+
+    v1_ts = [ts for ts, v in vib1s if v is not None]
+    v1_val = [v for ts, v in vib1s if v is not None]
+    n1 = len(v1_ts)
+    lo = hi = 0
+    rows = []
+    for ts, m1m in mean1m_cont:
+        if m1m is None:
+            continue
+        while hi < n1 and v1_ts[hi] <= ts + 0.5:
+            hi += 1
+        while lo < hi and v1_ts[lo] < ts - 119.5:
+            lo += 1
+        win = v1_val[lo:hi]
+        if len(win) < 10:
+            continue
+        sw = sorted(win)
+        nw = len(sw)
+        rows.append(
+            {
+                "ts": ts,
+                "m1m": m1m,
+                "p90": sw[int(0.90 * (nw - 1))],
+                "p95": sw[int(0.95 * (nw - 1))],
+                "max": sw[-1],
+                "c035": sum(1 for x in win if x > 0.35),
+                "c040": sum(1 for x in win if x > 0.40),
+                "c050": sum(1 for x in win if x > 0.50),
+                "c075": sum(1 for x in win if x > 0.75),
+                "c100": sum(1 for x in win if x > 1.00),
+            }
+        )
+
+    l1_a, l1_b = _ts(2026, 12, 21, 1, 37, 0), _ts(2026, 12, 21, 2, 21, 20)
+    l2_a, l2_b = _ts(2026, 12, 21, 2, 43, 40), _ts(2026, 12, 21, 3, 25, 30)
+    l3_a, l3_b = _ts(2026, 12, 21, 13, 53, 10), _ts(2026, 12, 21, 14, 39, 0)
+    has_l3 = bool(rows) and rows[-1]["ts"] >= l3_b
+
+    def is_clean_nonload(ts):
+        if ts < l1_a:
+            return True
+        if l1_b + 130 <= ts < l2_a:
+            return True
+        if l2_b + 130 <= ts < l3_a:
+            return True
+        if has_l3 and ts >= l3_b + 130:
+            return True
+        return False
+
+    clean_idle = [r for r in rows if is_clean_nonload(r["ts"])]
+    lines = ["", "--- 120s Rolling Raw 1s Metrics vs Current 1m Mean ---"]
+    lines.append(
+        "  Metric definitions (evaluated at 5s cadence on trailing [t-119.5s, t+0.5s] valid 1Hz samples): "
+        "120s_p90 / 120s_p95 / 120s_max = empirical quantiles/max; cnt(>T) = count of 1Hz samples > T g."
+    )
+    if clean_idle:
+        lines.append(f"  Clean non-load baseline/bumps/dryer (n={len(clean_idle)} 5s windows, >=130s post-load clearance):")
+        for key, label in (
+            ("m1m", "1m_mean"),
+            ("p90", "120s_p90"),
+            ("p95", "120s_p95"),
+            ("max", "120s_max"),
+            ("c035", "cnt(>0.35g)"),
+            ("c040", "cnt(>0.40g)"),
+            ("c050", "cnt(>0.50g)"),
+            ("c075", "cnt(>0.75g)"),
+            ("c100", "cnt(>1.00g)"),
+        ):
+            vals = sorted(r[key] for r in clean_idle)
+            top = max(clean_idle, key=lambda r: r[key])
+            lines.append(
+                f"    {label:11s}: med={vals[len(vals)//2]:.4f} p95={vals[int(0.95*(len(vals)-1))]:.4f} "
+                f"p99={vals[int(0.99*(len(vals)-1))]:.4f} max={vals[-1]:.4f} at {fmt_ts(top['ts'])}"
+            )
+
+    load_windows = [
+        ("Load1_agitation", _ts(2026, 12, 21, 1, 44, 40), _ts(2026, 12, 21, 2, 2, 0)),
+        ("Load1_quiet_gap", _ts(2026, 12, 21, 2, 4, 0), _ts(2026, 12, 21, 2, 8, 0)),
+        ("Load2_agitation", _ts(2026, 12, 21, 2, 45, 0), _ts(2026, 12, 21, 3, 7, 30)),
+        ("Load2_quiet_gap", _ts(2026, 12, 21, 3, 9, 30), _ts(2026, 12, 21, 3, 12, 0)),
+    ]
+    if has_l3:
+        load_windows.extend(
+            [
+                ("Load3_agitation", _ts(2026, 12, 21, 14, 1, 30), _ts(2026, 12, 21, 14, 19, 30)),
+                ("Load3_quiet_gap", _ts(2026, 12, 21, 14, 21, 0), _ts(2026, 12, 21, 14, 24, 0)),
+            ]
+        )
+    lines.append("  Load agitation & quiet-gap distributions:")
+    for lbl, ta, tb in load_windows:
+        sub = [r for r in rows if ta <= r["ts"] <= tb]
+        if not sub:
+            continue
+        p95s = sorted(r["p95"] for r in sub)
+        p90s = sorted(r["p90"] for r in sub)
+        m1ms = sorted(r["m1m"] for r in sub)
+        c50s = sorted(r["c050"] for r in sub)
+        lines.append(
+            f"    {lbl:16s} (n={len(sub):3d}): 1m(min={m1ms[0]:.3f} med={m1ms[len(m1ms)//2]:.3f}) | "
+            f"120s_p90(min={p90s[0]:.3f} med={p90s[len(p90s)//2]:.3f}) | "
+            f"120s_p95(min={p95s[0]:.3f} med={p95s[len(p95s)//2]:.3f} max={p95s[-1]:.3f}) | "
+            f"cnt>0.5(min={c50s[0]} med={c50s[len(c50s)//2]} max={c50s[-1]})"
+        )
+
+    def _sim_candidate(start_fn, sustain_ticks, cont_fn, off_fn):
+        consec = 0
+        running = False
+        off_due = None
+        events = []
+        for r in rows:
+            ts = r["ts"]
+            if off_due is not None and ts >= off_due:
+                off_due = None
+                if running:
+                    running = False
+                    events.append(("OFF", ts))
+            if not running:
+                consec = (consec + 1) if start_fn(r) else 0
+                if consec >= sustain_ticks:
+                    running = True
+                    consec = 0
+                    events.append(("ON", ts))
+            else:
+                if cont_fn(r):
+                    off_due = None
+                elif off_fn(r) and off_due is None:
+                    off_due = ts + params["off_delay_s"]
+        return events
+
+    lines.append("  Thresholded start-rule comparison (paired with current continue>0.25/off<0.20 + 600s delayed_off):")
+    candidates = [
+        ("120s_p95 >= 0.40g (30s / 6 ticks)", lambda r: r["p95"] >= 0.40, 6),
+        ("120s_p90 >= 0.35g (30s / 6 ticks)", lambda r: r["p90"] >= 0.35, 6),
+        ("120s_cnt(>0.50g) >= 10 (30s / 6 ticks)", lambda r: r["c050"] >= 10, 6),
+        ("120s_max >= 1.50g (30s / 6 ticks)", lambda r: r["max"] >= 1.50, 6),
+    ]
+    for cname, sfn, stick in candidates:
+        evs = _sim_candidate(sfn, stick, lambda r: r["m1m"] > 0.25, lambda r: r["m1m"] < 0.20)
+        ons = [ts for k, ts in evs if k == "ON"]
+        fps = [ts for ts in ons if is_clean_nonload(ts)]
+        l1_ons = [fmt_ts(ts) for ts in ons if l1_a <= ts <= l1_b + 600]
+        l2_ons = [fmt_ts(ts) for ts in ons if l2_a <= ts <= l2_b + 600]
+        l3_ons = [fmt_ts(ts) for ts in ons if l3_a <= ts <= l3_b + 600] if has_l3 else []
+        l3_str = f", L3={l3_ons}" if has_l3 else ""
+        lines.append(f"    {cname}: FP_nonload={len(fps)}, L1={l1_ons}, L2={l2_ons}{l3_str}")
+    lines.append(
+        "  Note on 120s_max: a single 1s physical bump holds a 120s rolling max elevated for 120 full seconds "
+        "(e.g., Dec 20 06:46:56 PT 1.321g bump), so short persistence (<=120s) on 120s_max does not reject 1s bumps."
+    )
+    return lines
+
+
 def build_report(trace_path: pathlib.Path) -> str:
     params = load_yaml_params(CONFIG_PATH)
     ha_params = load_ha_params(HA_PACKAGE_PATH)
@@ -409,13 +598,18 @@ def build_report(trace_path: pathlib.Path) -> str:
     by_ent = parse_trace(trace_path)
     vib1s, vib1s_non = to_numeric_series(by_ent["sensor.washing_machine_vibration"])
     mean1m, mean1m_non = to_numeric_series(by_ent["sensor.washermonitor_washing_machine_vibration_1m_mean"])
+    mean1m_esp_cont, ha_restart_transients = identify_ha_restart_transients(
+        mean1m,
+        by_ent["binary_sensor.washing_machine_running"],
+        by_ent["sensor.washermonitor_washer_display_state"],
+    )
 
     cad_1s = analyze_cadence(vib1s, 1.0, 3.0)
     cad_1m = analyze_cadence(mean1m, float(params["send_every"]), params["send_every"] * 1.5)
     win_chk = verify_1m_window_vs_1s(vib1s, mean1m, params["window_size"])
 
     dec20_load_start = datetime.datetime(2026, 12, 20, 17, 37, 0, tzinfo=TZ_PT).timestamp()
-    pre_load_mean = [(ts, v) for ts, v in mean1m if ts < dec20_load_start]
+    pre_load_mean = [(ts, v) for ts, v in mean1m_esp_cont if ts < dec20_load_start]
     daily = {}
     spikes = []
     for ts, v in pre_load_mean:
@@ -453,15 +647,124 @@ def build_report(trace_path: pathlib.Path) -> str:
             f"Unexpected pre-load false starts: pr9={pre_pr9['events']} pr16={pre_pr16['events']} curr={pre_curr['events']}"
         )
 
-    pr9 = simulate_detector(mean1m, mode="pr9")
-    pr16 = _run_from_params(mean1m, target_override=300.0)
-    curr = _run_from_params(mean1m)
+    pr9_raw = simulate_detector(mean1m, mode="pr9")
+    pr16 = _run_from_params(mean1m_esp_cont, target_override=300.0)
+    curr = _run_from_params(mean1m_esp_cont)
+    curr_raw = _run_from_params(mean1m)
 
     curr_lines, curr_segs = summarize_ha_finish(
         curr, min_run_s=ha_params["min_run_s"], finish_offset_s=ha_params["finish_offset_s"]
     )
-    if len(curr_segs) != 1 or not curr_segs[0]["eligible"]:
-        raise AssertionError(f"Expected 1 clean completed eligible cycle under revised YAML, got: {curr_segs}")
+    dec20_load1_end = datetime.datetime(2026, 12, 20, 18, 40, 0, tzinfo=TZ_PT).timestamp()
+    dec20_load2_end = datetime.datetime(2026, 12, 20, 19, 45, 0, tzinfo=TZ_PT).timestamp()
+    load1_segs = [s for s in curr_segs if s["on"] < dec20_load1_end]
+    load2_segs = [s for s in curr_segs if dec20_load1_end <= s["on"] < dec20_load2_end]
+    if len(load1_segs) != 1 or not load1_segs[0]["eligible"]:
+        raise AssertionError(f"Expected 1 clean eligible Dec 20 Load 1 cycle under current YAML, got: {load1_segs}")
+    if len(load2_segs) != 1 or not load2_segs[0]["eligible"]:
+        raise AssertionError(f"Expected 1 clean eligible Dec 20 Load 2 cycle (continuous ESP across HA restart), got: {load2_segs}")
+
+    ota_ts = datetime.datetime(2026, 12, 21, 3, 48, 42, tzinfo=datetime.timezone.utc).timestamp()
+    load3_onset_ts = datetime.datetime(2026, 12, 21, 13, 52, 0, tzinfo=datetime.timezone.utc).timestamp()
+    has_post_ota = bool(mean1m) and mean1m[-1][0] >= ota_ts
+    post_ota_report = []
+    if has_post_ota:
+        post_idle_raw = [(ts, v) for ts, v in mean1m_esp_cont if ota_ts <= ts < load3_onset_ts]
+        post_idle_vals = [v for _, v in post_idle_raw if v is not None]
+        post_vib1s_vals = [(ts, v) for ts, v in vib1s if ota_ts <= ts < load3_onset_ts and v is not None]
+        post_curr = _run_from_params(post_idle_raw)
+        if post_curr["events"] or post_curr["running_at_end"]:
+            raise AssertionError(f"Expected 0 post-OTA idle detections under current YAML, got: {post_curr}")
+
+        # Also assert 0 false starts after Load 3 finishes (14:50Z onward) if present
+        load3_off_ts = datetime.datetime(2026, 12, 21, 14, 50, 0, tzinfo=datetime.timezone.utc).timestamp()
+        post_l3_raw = [(ts, v) for ts, v in mean1m_esp_cont if ts >= load3_off_ts]
+        if post_l3_raw:
+            post_l3_curr = _run_from_params(post_l3_raw)
+            if post_l3_curr["events"] or post_l3_curr["running_at_end"]:
+                raise AssertionError(f"Expected 0 post-Load3 idle detections, got: {post_l3_curr}")
+
+        # Trace exact start_score peak post-OTA idle
+        score = 0.0
+        max_score = 0.0
+        for _, v in post_idle_raw:
+            if v is None:
+                score = 0.0
+            elif v >= params["start_enter"] or (score > 0.0 and v >= params["start_hold"]):
+                score = min(params["start_target"], score + params["start_step_up"])
+            elif score > 0.0 and v >= params["start_dip"]:
+                score = max(0.0, score - params["start_step_dip"])
+            else:
+                score = max(0.0, score - params["start_step_down"])
+            if score > max_score:
+                max_score = score
+
+        post_cad_1m = analyze_cadence(post_idle_raw, float(params["send_every"]), params["send_every"] * 1.5)
+        post_non_num = [(ts, v) for ts, v in post_idle_raw if v is None]
+        sorted_pm = sorted(post_idle_vals)
+        peak_ts, peak_val = max(((ts, v) for ts, v in post_idle_raw if v is not None), key=lambda x: x[1])
+
+        post_ota_report.append("")
+        post_ota_report.append(
+            f"--- Post-OTA Idle/Dryer Audit ({fmt_ts(ota_ts)} .. {fmt_ts(post_idle_raw[-1][0])}) ---"
+        )
+        post_ota_report.append(
+            "Note: Per Lee Dec 21 15:03 UTC timeline, Load 1 (01:40-02:20Z) and Load 2 delicates (02:45-03:25Z) "
+            "both ran BEFORE the 03:48:34-03:48:42Z OTA under old PR #9 firmware; post-OTA 03:49Z+ (0.1551g peak) was idle/dryer noise."
+        )
+        post_ota_report.append(
+            f"Post-OTA idle 1m_mean: {len(post_idle_raw)} rows ({len(post_idle_vals)} numeric, "
+            f"non_numeric={len(post_non_num)}, gaps(>{params['send_every']*1.5:.1f}s)={len(post_cad_1m['gaps'])}), "
+            f"1s numeric={len(post_vib1s_vals)}"
+        )
+        for a, b, dt in post_cad_1m["gaps"]:
+            post_ota_report.append(f"  post-OTA 1m_mean gap: {fmt_ts(a)} -> {fmt_ts(b)} (dt={dt:.2f}s)")
+        post_ota_report.append(
+            f"  1m_mean quantiles: p50={sorted_pm[len(sorted_pm)//2]:.4f}g, "
+            f"p90={sorted_pm[int(0.90*(len(sorted_pm)-1))]:.4f}g, "
+            f"p95={sorted_pm[int(0.95*(len(sorted_pm)-1))]:.4f}g, "
+            f"max={peak_val:.4f}g at {fmt_ts(peak_ts)}"
+        )
+        thr_parts = []
+        for thr in (0.12, 0.13, 0.14, 0.15, 0.16, 0.18):
+            cnt = sum(1 for v in post_idle_vals if v >= thr)
+            thr_parts.append(f">={thr:.2f}g:{cnt*params['send_every']}s")
+        post_ota_report.append("  Time above 1m_mean thresholds: " + ", ".join(thr_parts))
+        post_ota_report.append(
+            f"  Current YAML detector post-OTA idle: max_start_score={max_score:.1f}s/<{int(params['start_target'])}s, "
+            f"latched_runs=0, ha_guard_triggered=0"
+        )
+
+        def _win_stats(label: str, start_pt: tuple, end_pt: tuple) -> str:
+            ta = datetime.datetime(*start_pt, tzinfo=TZ_PT).timestamp()
+            tb = datetime.datetime(*end_pt, tzinfo=TZ_PT).timestamp()
+            m_vals = sorted(v for ts, v in mean1m if v is not None and ta <= ts < tb)
+            s_vals = [v for ts, v in vib1s if v is not None and ta <= ts < tb]
+            if not m_vals or not s_vals:
+                return f"  {label}: missing samples"
+            mu = sum(s_vals) / len(s_vals)
+            sd = statistics.stdev(s_vals) if len(s_vals) > 1 else 0.0
+            cv = sd / mu if mu > 0 else 0.0
+            w15 = [sum(s_vals[i : i + 15]) / 15.0 for i in range(0, max(1, len(s_vals) - 14))]
+            return (
+                f"  {label} [{fmt_ts(ta)} .. {fmt_ts(tb)}]: "
+                f"1m(med={m_vals[len(m_vals)//2]:.4f}g p90={m_vals[int(0.90*(len(m_vals)-1))]:.4f}g max={m_vals[-1]:.4f}g), "
+                f"1s(mean={mu:.4f}g cv={cv:.3f} w15_max={max(w15):.4f}g max={max(s_vals):.4f}g)"
+            )
+
+        post_ota_report.append("  Non-load elevated-amplitude & baseline windows (exact dryer timing unconfirmed):")
+        for lbl, a_pt, b_pt in (
+            ("Dec20_daytime_idle", (2026, 12, 20, 12, 0, 0), (2026, 12, 20, 15, 0, 0)),
+            ("Gap_1_to_2", (2026, 12, 20, 18, 22, 0), (2026, 12, 20, 18, 43, 30)),
+            ("Post_Load2_preOTA", (2026, 12, 20, 19, 27, 0), (2026, 12, 20, 19, 48, 30)),
+            ("Post_OTA_0349_0411_idle_or_dryer", (2026, 12, 20, 19, 49, 11), (2026, 12, 20, 20, 11, 21)),
+            ("Post_OTA_0411_0445_idle_or_dryer", (2026, 12, 20, 20, 11, 30), (2026, 12, 20, 20, 45, 0)),
+            ("Post_OTA_0445_0645_idle", (2026, 12, 20, 20, 45, 0), (2026, 12, 20, 22, 45, 0)),
+            ("Post_OTA_overnight_idle", (2026, 12, 21, 0, 0, 0), (2026, 12, 21, 5, 52, 0)),
+        ):
+            post_ota_report.append(_win_stats(lbl, a_pt, b_pt))
+
+    rolling_120s_report = evaluate_120s_rolling(vib1s, mean1m_esp_cont, params)
 
     out = []
     out.append("=== Washermonitor Real-History Replay Summary (Non-Secret Aggregates) ===")
@@ -474,7 +777,8 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"delayed_on={int(params['on_delay_s'])}s, delayed_off={int(params['off_delay_s'])}s"
     )
     out.append(
-        f"  HA YAML:  min_run_guard>={int(ha_params['min_run_s'])}s, finish_offset=-{int(ha_params['finish_offset_s'])}s"
+        f"  HA YAML:  min_run_guard>={int(ha_params['min_run_s'])}s (note: includes ESP {int(params['off_delay_s'])}s delayed_off in normal mode), "
+        f"finish_offset=-{int(ha_params['finish_offset_s'])}s"
     )
     out.append(
         f"Trace span (1m_mean): {fmt_ts(mean1m[0][0])} .. {fmt_ts(mean1m[-1][0])} "
@@ -495,6 +799,11 @@ def build_report(trace_path: pathlib.Path) -> str:
     )
     for ts, st in mean1m_non:
         out.append(f"  unavailable/non-numeric sample: {fmt_ts(ts)} -> {st!r}")
+    for ts_r, disp in ha_restart_transients:
+        out.append(
+            f"  HA-only restart transient annotated (ESP stayed running continuously): {fmt_ts(ts_r)} "
+            f"(resumed {disp!r} immediately on HA reconnect)"
+        )
     for a, b, dt in cad_1m["gaps"]:
         out.append(f"  1m_mean gap: {fmt_ts(a)} -> {fmt_ts(b)} (dt={dt:.2f}s)")
     out.append(
@@ -502,7 +811,7 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"median_diff={win_chk['median_abs_diff']:.5f}g, p95={win_chk['p95_abs_diff']:.5f}g, max={win_chk['max_abs_diff']:.5f}g"
     )
     out.append("")
-    out.append("--- Pre-Load Baseline & Non-Load Spikes (2026-12-10 .. 2026-12-20 17:37 PT) ---")
+    out.append(f"--- Pre-Load Baseline & Non-Load Spikes ({fmt_ts(mean1m[0][0])} .. 2026-12-20 17:37 PT) ---")
     for day in sorted(daily):
         vals = sorted(daily[day])
         n = len(vals)
@@ -515,27 +824,44 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"(max={max(v for _, v in spikes):.4f}g at {fmt_ts(max(spikes, key=lambda x: x[1])[0])})"
     )
     out.append(
-        f"  False starts across Dec 10 .. Dec 20 17:37 PT: "
+        f"  False starts across {fmt_ts(mean1m[0][0])} .. Dec 20 17:37 PT: "
         f"PR9={len(pre_pr9['events'])}, PR16_300s={len(pre_pr16['events'])}, CurrentYAML_{int(params['start_target'])}s={len(pre_curr['events'])}"
     )
+    out.extend(post_ota_report)
+    out.extend(rolling_120s_report)
     out.append("")
     out.append("--- Observed Live HA Entities ---")
     for ts, st in by_ent["binary_sensor.washing_machine_running"]:
         out.append(f"  binary_sensor.washing_machine_running: {fmt_ts(ts)} -> {st}")
+    for eid in ("input_boolean.needs_dryer", "input_datetime.washer_finished_at", "number.washermonitor_washer_post_finish_lcd_hours"):
+        for ts, st in by_ent.get(eid, []):
+            out.append(f"  {eid}: {fmt_ts(ts)} -> {st}")
     disp = by_ent["sensor.washermonitor_washer_display_state"]
     if disp:
         out.append(f"  sensor.washermonitor_washer_display_state: {len(disp)} transitions, latest={fmt_ts(disp[-1][0])} -> {disp[-1][1]}")
     out.append("")
-    out.append("--- Detector Comparison (Historical PR #9 & PR #16 vs Actual Revised YAML) ---")
+    out.append("--- Detector Comparison (Historical PR #9 & PR #16 vs PR #17 ESP + 300s/900s HA) ---")
     comparisons = [
-        ("1) Old PR #9 (m>0.25 start, DelayedOn 600s -> DelayedOff 600s, HA guard 1200s)", pr9, 1200.0, 600.0),
-        ("2) Prior PR #16 (start_score 300s, DelayedOn 0s -> DelayedOff 600s, HA guard 1200s)", pr16, 1200.0, 600.0),
+        ("1) Old PR #9 (raw HA trace; m>0.25 start, DelayedOn 600s -> DelayedOff 600s, live HA guard was 1200s)", pr9_raw, 1200.0, 600.0),
+        ("2) Prior PR #16 (continuous ESP across HA restart; start_score 300s, DelayedOn 0s -> DelayedOff 600s, HA guard 1200s)", pr16, 1200.0, 600.0),
         (
-            f"3) Current Revised YAML (start_score {int(params['start_target'])}s, "
+            f"3) PR #17 ESP + PR #18 HA 300s (continuous ESP across HA restart; start_score {int(params['start_target'])}s, "
             f"DelayedOn {int(params['on_delay_s'])}s -> DelayedOff {int(params['off_delay_s'])}s, "
             f"continue{'>' if params['continue_strict'] else '>='}{params['continue_thresh']:.2f}/off<{params['off_thresh']:.2f}, "
             f"HA guard {int(ha_params['min_run_s'])}s)",
             curr,
+            ha_params["min_run_s"],
+            ha_params["finish_offset_s"],
+        ),
+        (
+            "4) PR #17 ESP + 900s HA guard comparison (continuous ESP across HA restart; explicit 900s check)",
+            curr,
+            900.0,
+            ha_params["finish_offset_s"],
+        ),
+        (
+            "5) PR #17 ESP + 300s HA (naive raw-recorder mode where 03:06:22Z HA restart unavailable resets ESP)",
+            curr_raw,
             ha_params["min_run_s"],
             ha_params["finish_offset_s"],
         ),
@@ -549,14 +875,15 @@ def build_report(trace_path: pathlib.Path) -> str:
     out.append("")
     out.append("--- False-Start Ground-Truth Limits & Privacy ---")
     out.append(
-        "  - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10 onward), "
-        "binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no external "
-        "manual laundry log exists for Dec 10-19 (where max 1m_mean was 0.151g, consistent with idle/bumps). "
-        "Undetected low-vibration cycles prior to Dec 10 are outside the empirical window."
+        "  - Ground-truth limits: HA recorder retention covers ~10.1 days (2026-12-11 onward), "
+        "binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no per-axis raw acceleration "
+        "exists in HA recorder (raw_accel_* are internal: true). Do not overfit unconfirmed idle/dryer window labels "
+        "or claim universal zero false positives beyond the observed empirical trace."
     )
     out.append(
-        "  - Completeness caveat: Any segment shown as INCOMPLETE AT TRACE END has not yet completed "
-        "its 10-min delayed_off in the exported snapshot; do not treat projected finish as observed completion."
+        f"  - Guard/off-delay caveat: HA washer_finished guard is {int(ha_params['min_run_s'])}s total ON duration, "
+        f"which includes ESPHome's {int(params['off_delay_s'])}s delayed_off in normal mode; any normal-mode ESP latch "
+        "satisfies HA >= 300s, so false-positive gating rests on ESPHome's start_score latch."
     )
     out.append("  - Privacy: Raw trace resides only in gitignored .washer-private/; no secrets or unrelated entities are stored.")
     return "\n".join(out) + "\n"

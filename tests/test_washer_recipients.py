@@ -59,12 +59,14 @@ class WasherRecipients(unittest.TestCase):
         conditions = self.automations['washer_finished']['conditions']
         self.assertIn({'condition': 'state', 'entity_id': 'input_boolean.needs_dryer', 'state': 'off'}, conditions)
 
-    def test_exact_minimum_run_guard_accounts_for_10m_off_delay(self):
+    def test_minimum_run_guard_300s_and_off_delay_interaction(self):
         condition = self.automations['washer_finished']['conditions'][1]['value_template']
-        self.assertIn('>= 900', condition)
+        self.assertIn('>= 300', condition)
         now = datetime(2026, 1, 1, 12, 0, 0)
-        # 900s = 5 min active ON activity + 10 min (600s) off delay; < 900s rejects brief bumps/handling
-        for seconds, expected in [(600, False), (690, False), (899, False), (900, True), (1080, True), (1800, True)]:
+        # Total ON includes ESPHome's 600 s delayed_off in normal mode, so any normal ESP latch
+        # (>= 600 s ON) satisfies >= 300 s; < 300 s only blocks shorter transitions (e.g. test mode
+        # or early unavailable drops). False-positive rejection relies on ESPHome's start_score.
+        for seconds, expected in [(0, False), (299, False), (300, True), (600, True), (690, True), (900, True), (1800, True)]:
             trigger = SimpleNamespace(from_state=SimpleNamespace(last_changed=now - timedelta(seconds=seconds)))
             with self.subTest(seconds=seconds):
                 self.assertEqual(self.render(condition, {'now': lambda: now, 'trigger': trigger}), expected)

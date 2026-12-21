@@ -6,6 +6,7 @@ Real Home Assistant recorder replay lives in docs/washer/replay_recorder.py.
 Run with PyYAML and Jinja2 installed: python -m unittest discover -s tests -v
 """
 from datetime import datetime, timedelta, timezone
+import json
 import math
 import pathlib
 import shutil
@@ -24,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from docs.washer.replay_recorder import (  # noqa: E402
     _EspYamlLoader,
+    identify_ha_restart_transients,
     load_ha_params,
     load_yaml_params,
     simulate_detector as _replay_sim,
@@ -31,6 +33,7 @@ from docs.washer.replay_recorder import (  # noqa: E402
 
 CONFIG_PATH = REPO_ROOT / 'kubernetes/apps/home/esphome/config/washermonitor.yaml'
 HA_PACKAGE_PATH = REPO_ROOT / 'kubernetes/apps/home/home-assistant/app/packages/washer.yaml'
+REAL_FIXTURES_PATH = REPO_ROOT / 'tests/fixtures/washer_real_derived_cycles.json'
 
 
 def _simulate_esphome_detector(
@@ -319,13 +322,13 @@ class WasherMonitorConfigTests(unittest.TestCase):
         self.assertEqual(axp['id'], 'axp')
         self.assertEqual(axp['model'], 'M5STICKC')
 
-        # Revised YAML parameters match expected 2-min start / 10-min off / 900s HA guard
+        # Revised YAML parameters match expected 2-min start / 10-min off / 300s HA guard
         self.assertEqual(self.esp_params['start_target'], 120.0)
         self.assertEqual(self.esp_params['on_delay_s'], 0.0)
         self.assertEqual(self.esp_params['off_delay_s'], 600.0)
         self.assertEqual(self.esp_params['continue_thresh'], 0.25)
         self.assertEqual(self.esp_params['off_thresh'], 0.20)
-        self.assertEqual(self.ha_params['min_run_s'], 900.0)
+        self.assertEqual(self.ha_params['min_run_s'], 300.0)
         self.assertEqual(self.ha_params['finish_offset_s'], 600.0)
 
         # Binary sensors: running ID, button A clear (start_score updated on 5s 1m-mean sensor)
@@ -430,24 +433,26 @@ class WasherStartSyntheticTests(unittest.TestCase):
         self.assertEqual([e[0] for e in res_light['esp_events']], ['ON', 'OFF'])
         self.assertTrue(res_light['needs_dryer'])
 
-    def test_synthetic_exact_900s_ha_guard_boundary(self):
-        # With 2m latch + 10m (600s) off delay:
-        # - 5m00s active after latch (7m total vibration -> 300s active + 600s off = 900s ON) -> PASS
-        # - 4m55s active after latch (6m55s total vibration -> 295s active + 600s off = 895s ON) -> BLOCKED
-        pts_pass = [(t, 0.10) for t in range(0, 60, 5)]
-        pts_pass += [(t, 0.70) for t in range(60, 480, 5)]  # 420s busy: latch @ 175s, drop @ 480s -> 305s + 600s = 905s
-        pts_pass += [(t, 0.10) for t in range(480, 1400, 5)]
-        res_pass = simulate_ha_cycle(pts_pass)
-        self.assertEqual([e[0] for e in res_pass['esp_events']], ['ON', 'OFF'])
-        self.assertTrue(res_pass['needs_dryer'])
+    def test_synthetic_300s_ha_guard_boundary_and_off_delay_caveat(self):
+        # With 600s normal delayed_off included in total ON duration, any normal ESPHome latch
+        # runs >= 600s >= 300s and passes the HA guard (even a brief 2m10s vibration -> 610s ON).
+        pts_short_latch = [(t, 0.10) for t in range(0, 60, 5)]
+        pts_short_latch += [(t, 0.70) for t in range(60, 190, 5)]  # latch @ 175s, drop @ 190s -> OFF @ 790s (615s ON)
+        pts_short_latch += [(t, 0.10) for t in range(190, 1000, 5)]
+        res_short = simulate_ha_cycle(pts_short_latch)
+        self.assertEqual([e[0] for e in res_short['esp_events']], ['ON', 'OFF'])
+        self.assertGreaterEqual(res_short['esp_events'][1][1] - res_short['esp_events'][0][1], 600)
+        self.assertTrue(res_short['needs_dryer'])
 
-        pts_block = [(t, 0.10) for t in range(0, 60, 5)]
-        pts_block += [(t, 0.70) for t in range(60, 470, 5)]  # 410s busy: latch @ 175s, drop @ 470s -> 295s + 600s = 895s
-        pts_block += [(t, 0.10) for t in range(470, 1400, 5)]
-        res_block = simulate_ha_cycle(pts_block)
-        self.assertEqual([e[0] for e in res_block['esp_events']], ['ON', 'OFF'])
-        self.assertEqual(res_block['esp_events'][1][1] - res_block['esp_events'][0][1], 895)
-        self.assertFalse(res_block['needs_dryer'])
+        # Exact 300s HA Jinja guard boundary still blocks < 300s (e.g. test-mode 20s off-delay or early drop)
+        pkg = yaml.safe_load(HA_PACKAGE_PATH.read_text(encoding='utf-8'))
+        wf = next(a for a in pkg['automation'] if a['id'] == 'washer_finished')
+        guard_tpl = next(c['value_template'] for c in wf['conditions'] if 'value_template' in c)
+        env = NativeEnvironment()
+        now = datetime(2026, 12, 21, 0, 0, 0, tzinfo=timezone.utc)
+        for dur_s, expected in ((299, False), (300, True), (600, True)):
+            trig = SimpleNamespace(from_state=SimpleNamespace(last_changed=now - timedelta(seconds=dur_s)))
+            self.assertEqual(bool(env.from_string(guard_tpl).render(now=lambda d=now: d, trigger=trig)), expected)
 
     def test_synthetic_dec20_shaped_load_curve_old_vs_new(self):
         # SYNTHETIC 5s curve shaped like observed Dec 20 load:
@@ -514,28 +519,46 @@ class WasherStartSyntheticTests(unittest.TestCase):
         self.assertEqual(simulate_tuned(drift_pts), [])
 
         # 4. Prolonged 20s 2g pickup and 30-degree permanent tilt (EMA decay):
-        # Even if 60s window + 100s EMA decay exceeds 120s on ESP, total ON (~635-690s) is < 900s HA guard -> needs_dryer stays OFF!
+        # These latch on ESPHome (~635-690s ON). With HA guard lowered to >= 300s (which includes
+        # ESPHome's 600s delayed_off), any normal-mode ESPHome latch passes HA; false-positive
+        # prevention for shorter/weaker disturbances rests on ESPHome's start_score latch.
         pickup_pts = simulate_esp_pipeline(
             [(0, 0, 1.0)] * 120 + [(0.8, 0.6, 1.8)] * 20 + [(0, 0, 1.0)] * 1200,
             baseline_noise=0.10,
         )
         res_pickup = simulate_ha_cycle(pickup_pts)
-        self.assertFalse(res_pickup['needs_dryer'])
+        self.assertEqual([e[0] for e in res_pickup['esp_events']], ['ON', 'OFF'])
+        self.assertLess(res_pickup['esp_events'][1][1] - res_pickup['esp_events'][0][1], 900)
+        self.assertTrue(res_pickup['needs_dryer'])
 
         tilt_pts = simulate_esp_pipeline(
             [(0, 0, 1.0)] * 120 + [(0.8, 0.6, 1.8)] * 10 + [(0.5, 0.0, 0.866)] * 1200,
             baseline_noise=0.10,
         )
         res_tilt = simulate_ha_cycle(tilt_pts)
-        self.assertFalse(res_tilt['needs_dryer'])
+        self.assertEqual([e[0] for e in res_tilt['esp_events']], ['ON', 'OFF'])
+        self.assertLess(res_tilt['esp_events'][1][1] - res_tilt['esp_events'][0][1], 900)
+        self.assertTrue(res_tilt['needs_dryer'])
 
-        # 5. Brief 3-min burst/drain test -> total ON 660s < 900s HA guard -> needs_dryer stays OFF
+        # 5. Brief 3-min burst/drain test -> total ON 665s >= 300s HA guard -> needs_dryer turns ON
         burst_pts = [(t, 0.10) for t in range(0, 60, 5)]
         burst_pts += [(t, 0.60) for t in range(60, 240, 5)]
         burst_pts += [(t, 0.10) for t in range(240, 1200, 5)]
         res_burst = simulate_ha_cycle(burst_pts)
         self.assertEqual([e[0] for e in res_burst['esp_events']], ['ON', 'OFF'])
-        self.assertFalse(res_burst['needs_dryer'])
+        self.assertEqual(res_burst['esp_events'][1][1] - res_burst['esp_events'][0][1], 665)
+        self.assertTrue(res_burst['needs_dryer'])
+
+    def test_synthetic_post_ota_0155g_idle_dryer_not_detected_under_300s_guard(self):
+        # SYNTHETIC idle/dryer waveform matching observed post-OTA 03:49-04:11 UTC elevated window
+        # (0.126g median, 0.1551g peak on 0.105g daytime baseline — idle/dryer noise after Load 2
+        # finished at ~03:25 UTC): never reaches 0.16g/0.18g, so start_score remains 0.0.
+        pts = [(t, 0.105) for t in range(0, 300, 5)]
+        pts += [(t, 0.1551 if 360 <= t < 390 else (0.1461 if 720 <= t < 810 else 0.1264)) for t in range(300, 1620, 5)]
+        pts += [(t, 0.105) for t in range(1620, 2400, 5)]
+        res = simulate_ha_cycle(pts)
+        self.assertEqual(res['esp_events'], [])
+        self.assertFalse(res['needs_dryer'])
 
     def test_synthetic_nan_resets_start_score_and_short_test_mode_clears_test_used(self):
         # NaN sample mid-accumulation resets start_score so start does not prematurely latch
@@ -801,6 +824,15 @@ int main() {{
                 {10: True, 50: False},
             ),
         }
+        fixtures = json.loads(REAL_FIXTURES_PATH.read_text(encoding='utf-8'))
+        for key in (
+            'load1_normal',
+            'load2_delicates_continuous',
+            'elevated_idle_or_dryer_pre_ota',
+            'elevated_idle_or_dryer_post_ota',
+            'real_bump_132g_idle',
+        ):
+            profiles[f'real_{key}'] = ([(int(t), float(v)) for t, v in fixtures[key]['points_5s']], None)
         for name, (pts, sched) in profiles.items():
             with self.subTest(profile=name):
                 cpp_ev = self._run_cpp(pts, test_schedule=sched)
@@ -1036,6 +1068,57 @@ class WasherToolingSanitizationTests(unittest.TestCase):
         self.assertNotIn('access_token', nd['attributes'])
         self.assertNotIn('entity_picture', nd['attributes'])
         self.assertEqual(clean['entities']['binary_sensor.washing_machine_running']['error'], 'HTTP 401 [REDACTED]')
+
+
+class WasherRealDerivedRegressionTests(unittest.TestCase):
+    """Regression tests on non-secret real-derived Load 1, Load 2 delicates, idle/dryer, and 1.32g bump curves."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixtures = json.loads(REAL_FIXTURES_PATH.read_text(encoding='utf-8'))
+
+    def test_real_derived_load1_normal_and_load2_delicates_pass_300s_and_900s(self):
+        for key, min_dur in (('load1_normal', 3000), ('load2_delicates_continuous', 2900)):
+            with self.subTest(cycle=key):
+                pts = [(int(t), float(v)) for t, v in self.fixtures[key]['points_5s']]
+                pr9_ev = simulate_pr9(pts)
+                self.assertEqual([e[0] for e in pr9_ev], ['ON', 'OFF', 'ON', 'OFF'])
+
+                res = simulate_ha_cycle(pts)
+                self.assertEqual([e[0] for e in res['esp_events']], ['ON', 'OFF'])
+                dur = res['esp_events'][1][1] - res['esp_events'][0][1]
+                self.assertGreaterEqual(dur, min_dur)
+                self.assertGreaterEqual(dur, 900)
+                self.assertTrue(res['needs_dryer'])
+
+    def test_real_derived_elevated_idle_dryer_and_132g_bump_rejected(self):
+        for key in ('elevated_idle_or_dryer_pre_ota', 'elevated_idle_or_dryer_post_ota', 'real_bump_132g_idle'):
+            with self.subTest(window=key):
+                pts = [(int(t), float(v)) for t, v in self.fixtures[key]['points_5s']]
+                res = simulate_ha_cycle(pts)
+                self.assertEqual(res['esp_events'], [])
+                self.assertFalse(res['needs_dryer'])
+
+    def test_identify_ha_restart_transients_preserves_esp_continuity(self):
+        mean1m = [(100.0, 0.68), (125.0, None), (125.5, 0.60), (200.0, None), (208.0, None), (235.0, 0.11)]
+        running = [
+            (90.0, 'on'),
+            (125.0, 'unavailable'),
+            (125.2, 'on'),
+            (200.0, 'unavailable'),
+            (208.0, 'unknown'),
+            (235.0, 'off'),
+        ]
+        display = [
+            (60.0, 'WASHING 5m'),
+            (125.0, 'unavailable'),
+            (125.2, 'WASHING 6m'),
+            (200.0, 'unavailable'),
+            (208.0, 'IDLE'),
+        ]
+        filtered, annotated = identify_ha_restart_transients(mean1m, running, display)
+        self.assertEqual(annotated, [(125.0, 'WASHING 6m')])
+        self.assertEqual(filtered, [(100.0, 0.68), (125.5, 0.60), (200.0, None), (208.0, None), (235.0, 0.11)])
 
 
 if __name__ == '__main__':
