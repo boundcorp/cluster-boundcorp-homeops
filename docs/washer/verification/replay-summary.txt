@@ -1,22 +1,28 @@
 === Washermonitor Real-History Replay Summary (Non-Secret Aggregates) ===
 Configs verified: kubernetes/apps/home/esphome/config/washermonitor.yaml, kubernetes/apps/home/home-assistant/app/packages/washer.yaml
   ESP YAML: 1s=1s, 1m_mean=1s, window=60, send_every=5, start_score=120s (enter>=0.18, hold>=0.16, dip>=0.14), continue>0.25, off<0.20, delayed_on=0s, delayed_off=600s
-  HA YAML:  min_run_guard>=900s, finish_offset=-600s
-Trace span (1m_mean): 2026-12-10 04:12:01 PT (12:12:01Z) .. 2026-12-20 18:45:52 PT (02:45:52Z) (10.61 days, 183256 samples)
+  HA YAML:  min_run_guard>=300s (note: includes ESP 600s delayed_off in normal mode), finish_offset=-600s
+Trace span (1m_mean): 2026-12-11 04:12:01 PT (12:12:01Z) .. 2026-12-21 05:52:11 PT (13:52:11Z) (10.07 days, 173962 samples)
 
 --- Emitted Sample Cadence & Gap/Unavailable Audit ---
-sensor.washing_machine_vibration: 912174 rows, dt~1s (99.549% rounded 1s, median=1.000s), top_dt=[(1, 908055), (2, 4107), (0, 6), (3, 3), (110, 1), (46, 1)], non_numeric=1, gaps(>3s)=2
-sensor.washermonitor_washing_machine_vibration_1m_mean: 183256 rows, dt~5s (99.997% rounded 5s, median=5.000s), top_dt=[(5, 183250), (10, 2), (111, 1), (46, 1), (2, 1)], non_numeric=1, gaps(>7.5s)=4
+sensor.washing_machine_vibration: 859336 rows, dt~1s (98.776% rounded 1s, median=1.000s), top_dt=[(1, 848817), (2, 10465), (0, 33), (3, 14), (110, 1), (46, 1)], non_numeric=4, gaps(>3s)=17
+sensor.washermonitor_washing_machine_vibration_1m_mean: 173962 rows, dt~5s (99.982% rounded 5s, median=5.000s), top_dt=[(5, 173930), (4, 11), (6, 10), (10, 2), (111, 1), (46, 1)], non_numeric=4, gaps(>7.5s)=8
   unavailable/non-numeric sample: 2026-12-19 12:40:28 PT (20:40:28Z) -> 'unavailable'
+  unavailable/non-numeric sample: 2026-12-20 19:06:22 PT (03:06:22Z) -> 'unavailable'
+  unavailable/non-numeric sample: 2026-12-20 19:48:34 PT (03:48:34Z) -> 'unavailable'
+  unavailable/non-numeric sample: 2026-12-20 19:48:42 PT (03:48:42Z) -> 'unknown'
   1m_mean gap: 2026-12-17 05:17:11 PT (13:17:11Z) -> 2026-12-17 05:17:21 PT (13:17:21Z) (dt=9.99s)
   1m_mean gap: 2026-12-19 12:38:37 PT (20:38:37Z) -> 2026-12-19 12:40:28 PT (20:40:28Z) (dt=111.25s)
   1m_mean gap: 2026-12-19 12:40:28 PT (20:40:28Z) -> 2026-12-19 12:41:14 PT (20:41:14Z) (dt=46.44s)
   1m_mean gap: 2026-12-19 19:43:42 PT (03:43:42Z) -> 2026-12-19 19:43:52 PT (03:43:52Z) (dt=10.00s)
-Window cross-check (trailing 60x1s vs 1m_mean, n=2674): median_diff=0.00179g, p95=0.03753g, max=0.15934g
+  1m_mean gap: 2026-12-20 19:05:57 PT (03:05:57Z) -> 2026-12-20 19:06:22 PT (03:06:22Z) (dt=25.17s)
+  1m_mean gap: 2026-12-20 19:48:22 PT (03:48:22Z) -> 2026-12-20 19:48:34 PT (03:48:34Z) (dt=12.09s)
+  1m_mean gap: 2026-12-20 19:48:34 PT (03:48:34Z) -> 2026-12-20 19:48:42 PT (03:48:42Z) (dt=8.19s)
+  1m_mean gap: 2026-12-20 19:48:42 PT (03:48:42Z) -> 2026-12-20 19:49:11 PT (03:49:11Z) (dt=28.53s)
+Window cross-check (trailing 60x1s vs 1m_mean, n=10456): median_diff=0.00263g, p95=0.01742g, max=0.18687g
 
---- Pre-Load Baseline & Non-Load Spikes (2026-12-10 .. 2026-12-20 17:37 PT) ---
-  2026-12-10: n=14256 median=0.0488g p90=0.0558g max=0.0679g
-  2026-12-11: n=17280 median=0.0470g p90=0.0517g max=0.0608g
+--- Pre-Load Baseline & Non-Load Spikes (2026-12-11 04:12:01 PT (12:12:01Z) .. 2026-12-20 17:37 PT) ---
+  2026-12-11: n=14256 median=0.0466g p90=0.0511g max=0.0608g
   2026-12-12: n=17280 median=0.0456g p90=0.0501g max=0.0602g
   2026-12-13: n=17280 median=0.0449g p90=0.0491g max=0.0583g
   2026-12-14: n=17280 median=0.0462g p90=0.0510g max=0.0610g
@@ -27,7 +33,22 @@ Window cross-check (trailing 60x1s vs 1m_mean, n=2674): median_diff=0.00179g, p9
   2026-12-19: n=17249 median=0.0891g p90=0.1051g max=0.1387g
   2026-12-20: n=12684 median=0.0967g p90=0.1105g max=0.1506g
   Non-load samples >= 0.135g: 16 samples (max=0.1506g at 2026-12-20 06:47:22 PT (14:47:22Z))
-  False starts across Dec 10 .. Dec 20 17:37 PT: PR9=0, PR16_300s=0, CurrentYAML_120s=0
+  False starts across 2026-12-11 04:12:01 PT (12:12:01Z) .. Dec 20 17:37 PT: PR9=0, PR16_300s=0, CurrentYAML_120s=0
+
+--- Post-OTA Overnight Audit (2026-12-20 19:48:42 PT (03:48:42Z) .. 2026-12-21 05:52:11 PT (13:52:11Z)) ---
+Post-OTA 1m_mean: 7238 rows (7237 numeric, non_numeric=1, gaps(>7.5s)=1), 1s numeric=30004
+  post-OTA 1m_mean gap: 2026-12-20 19:48:42 PT (03:48:42Z) -> 2026-12-20 19:49:11 PT (03:49:11Z) (dt=28.53s)
+  1m_mean quantiles: p50=0.0958g, p90=0.1112g, p95=0.1171g, max=0.1551g at 2026-12-20 19:52:11 PT (03:52:11Z)
+  Time above 1m_mean thresholds: >=0.12g:1390s, >=0.13g:500s, >=0.14g:95s, >=0.15g:30s, >=0.16g:0s, >=0.18g:0s
+  Current YAML detector post-OTA: max_start_score=0.0s/<120s, latched_runs=0, ha_guard_triggered=0 (never latched ON, so HA 300s guard was never reached)
+  Overlapping elevated-amplitude & baseline windows (unconfirmed ground-truth labels):
+  Dec20_daytime_idle [2026-12-20 12:00:00 PT (20:00:00Z) .. 2026-12-20 15:00:00 PT (23:00:00Z)]: 1m(med=0.1052g p90=0.1158g max=0.1304g), 1s(mean=0.1055g cv=0.432 w15_max=0.1643g max=0.5226g)
+  Gap_1_to_2 [2026-12-20 18:22:00 PT (02:22:00Z) .. 2026-12-20 18:43:30 PT (02:43:30Z)]: 1m(med=0.1201g p90=0.1397g max=0.1567g), 1s(mean=0.1204g cv=0.448 w15_max=0.1978g max=0.3279g)
+  Post_Load2_preOTA [2026-12-20 19:27:00 PT (03:27:00Z) .. 2026-12-20 19:48:30 PT (03:48:30Z)]: 1m(med=0.1319g p90=0.1534g max=0.1688g), 1s(mean=0.1342g cv=0.442 w15_max=0.2043g max=0.4238g)
+  Post_OTA_Candidate_W1 [2026-12-20 19:49:11 PT (03:49:11Z) .. 2026-12-20 20:11:21 PT (04:11:21Z)]: 1m(med=0.1264g p90=0.1372g max=0.1551g), 1s(mean=0.1253g cv=0.443 w15_max=0.1989g max=0.3425g)
+  Post_OTA_Candidate_W2 [2026-12-20 20:11:30 PT (04:11:30Z) .. 2026-12-20 20:45:00 PT (04:45:00Z)]: 1m(med=0.1113g p90=0.1202g max=0.1309g), 1s(mean=0.1123g cv=0.428 w15_max=0.1490g max=0.3496g)
+  Post_OTA_W3 [2026-12-20 20:45:00 PT (04:45:00Z) .. 2026-12-20 22:45:00 PT (06:45:00Z)]: 1m(med=0.1047g p90=0.1138g max=0.1284g), 1s(mean=0.1042g cv=0.427 w15_max=0.1523g max=0.3139g)
+  Post_OTA_overnight [2026-12-21 00:00:00 PT (08:00:00Z) .. 2026-12-21 05:52:29 PT (13:52:29Z)]: 1m(med=0.0914g p90=0.1011g max=0.1170g), 1s(mean=0.0916g cv=0.428 w15_max=0.1365g max=0.3125g)
 
 --- Observed Live HA Entities ---
   binary_sensor.washing_machine_running: 2026-12-19 12:40:28 PT (20:40:28Z) -> unavailable
@@ -36,7 +57,16 @@ Window cross-check (trailing 60x1s vs 1m_mean, n=2674): median_diff=0.00179g, p9
   binary_sensor.washing_machine_running: 2026-12-20 18:13:22 PT (02:13:22Z) -> off
   binary_sensor.washing_machine_running: 2026-12-20 18:18:27 PT (02:18:27Z) -> on
   binary_sensor.washing_machine_running: 2026-12-20 18:31:17 PT (02:31:17Z) -> off
-  sensor.washermonitor_washer_display_state: 36 transitions, latest=2026-12-20 18:31:18 PT (02:31:18Z) -> IDLE
+  binary_sensor.washing_machine_running: 2026-12-20 19:00:17 PT (03:00:17Z) -> on
+  binary_sensor.washing_machine_running: 2026-12-20 19:06:22 PT (03:06:22Z) -> unavailable
+  binary_sensor.washing_machine_running: 2026-12-20 19:06:22 PT (03:06:22Z) -> on
+  binary_sensor.washing_machine_running: 2026-12-20 19:19:37 PT (03:19:37Z) -> off
+  binary_sensor.washing_machine_running: 2026-12-20 19:23:32 PT (03:23:32Z) -> on
+  binary_sensor.washing_machine_running: 2026-12-20 19:36:17 PT (03:36:17Z) -> off
+  binary_sensor.washing_machine_running: 2026-12-20 19:48:34 PT (03:48:34Z) -> unavailable
+  binary_sensor.washing_machine_running: 2026-12-20 19:48:42 PT (03:48:42Z) -> unknown
+  binary_sensor.washing_machine_running: 2026-12-20 19:49:11 PT (03:49:11Z) -> off
+  sensor.washermonitor_washer_display_state: 74 transitions, latest=2026-12-20 19:48:42 PT (03:48:42Z) -> IDLE
 
 --- Detector Comparison (Historical PR #9 & PR #16 vs Actual Revised YAML) ---
 1) Old PR #9 (m>0.25 start, DelayedOn 600s -> DelayedOff 600s, HA guard 1200s)
@@ -44,18 +74,36 @@ Window cross-check (trailing 60x1s vs 1m_mean, n=2674): median_diff=0.00179g, p9
   OFF 2026-12-20 18:13:22 PT (02:13:22Z) (delayed_off_expired)
   ON  2026-12-20 18:18:27 PT (02:18:27Z) (latched)
   OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired)
+  ON  2026-12-20 19:00:17 PT (03:00:17Z) (latched)
+  OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable)
+  ON  2026-12-20 19:23:32 PT (03:23:32Z) (latched)
+  OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired)
   segment ON 2026-12-20 17:54:32 PT (01:54:32Z) -> OFF 2026-12-20 18:13:22 PT (02:13:22Z) (delayed_off_expired), dur=18m50s (1130s), ha_1200s_guard=BLOCKED (<1200s)
   segment ON 2026-12-20 18:18:27 PT (02:18:27Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=12m50s (770s), ha_1200s_guard=BLOCKED (<1200s)
+  segment ON 2026-12-20 19:00:17 PT (03:00:17Z) -> OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable), dur=6m05s (365s), ha_1200s_guard=BLOCKED (<1200s)
+  segment ON 2026-12-20 19:23:32 PT (03:23:32Z) -> OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired), dur=12m45s (765s), ha_1200s_guard=BLOCKED (<1200s)
 2) Prior PR #16 (start_score 300s, DelayedOn 0s -> DelayedOff 600s, HA guard 1200s)
   ON  2026-12-20 17:42:42 PT (01:42:42Z) (latched)
   OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired)
+  ON  2026-12-20 18:49:22 PT (02:49:22Z) (latched)
+  OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable)
+  ON  2026-12-20 19:11:17 PT (03:11:17Z) (latched)
+  OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired)
   segment ON 2026-12-20 17:42:42 PT (01:42:42Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=48m35s (2915s), ha_1200s_guard=PASS, finished_at=2026-12-20 18:21:17 PT (02:21:17Z)
-3) Current Revised YAML (start_score 120s, DelayedOn 0s -> DelayedOff 600s, continue>0.25/off<0.20, HA guard 900s)
+  segment ON 2026-12-20 18:49:22 PT (02:49:22Z) -> OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable), dur=17m00s (1020s), ha_1200s_guard=BLOCKED (<1200s)
+  segment ON 2026-12-20 19:11:17 PT (03:11:17Z) -> OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired), dur=25m00s (1500s), ha_1200s_guard=PASS, finished_at=2026-12-20 19:26:17 PT (03:26:17Z)
+3) Current Revised YAML (start_score 120s, DelayedOn 0s -> DelayedOff 600s, continue>0.25/off<0.20, HA guard 300s)
   ON  2026-12-20 17:39:42 PT (01:39:42Z) (latched)
   OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired)
-  segment ON 2026-12-20 17:39:42 PT (01:39:42Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=51m35s (3095s), ha_900s_guard=PASS, finished_at=2026-12-20 18:21:17 PT (02:21:17Z)
+  ON  2026-12-20 18:46:22 PT (02:46:22Z) (latched)
+  OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable)
+  ON  2026-12-20 19:08:17 PT (03:08:17Z) (latched)
+  OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired)
+  segment ON 2026-12-20 17:39:42 PT (01:39:42Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=51m35s (3095s), ha_300s_guard=PASS, finished_at=2026-12-20 18:21:17 PT (02:21:17Z)
+  segment ON 2026-12-20 18:46:22 PT (02:46:22Z) -> OFF 2026-12-20 19:06:22 PT (03:06:22Z) (unavailable), dur=20m00s (1200s), ha_300s_guard=PASS, finished_at=2026-12-20 18:56:22 PT (02:56:22Z)
+  segment ON 2026-12-20 19:08:17 PT (03:08:17Z) -> OFF 2026-12-20 19:36:17 PT (03:36:17Z) (delayed_off_expired), dur=28m00s (1680s), ha_300s_guard=PASS, finished_at=2026-12-20 19:26:17 PT (03:26:17Z)
 
 --- False-Start Ground-Truth Limits & Privacy ---
-  - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10 onward), binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no external manual laundry log exists for Dec 10-19 (where max 1m_mean was 0.151g, consistent with idle/bumps). Undetected low-vibration cycles prior to Dec 10 are outside the empirical window.
-  - Completeness caveat: Any segment shown as INCOMPLETE AT TRACE END has not yet completed its 10-min delayed_off in the exported snapshot; do not treat projected finish as observed completion.
+  - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10/11 onward), binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no external manual laundry log or per-axis raw acceleration exists in HA recorder (raw_accel_* are internal: true). Post-OTA elevated windows (e.g. W1 19:49:11-20:11:21 PT, max 0.1551g) overlap in amplitude and 1s CV/kurtosis with pre-OTA Gap_1_to_2 (18:22-18:43:30 PT, max 0.1567g) and Post_Load2_preOTA (19:27-19:48:30 PT, max 0.1688g); do not assign delicates vs adjacent-dryer labels without user timing confirmation.
+  - Guard/off-delay caveat: HA washer_finished guard is 300s total ON duration, which includes ESPHome's 600s delayed_off in normal mode; any normal-mode ESP latch satisfies HA >= 300s, so false-positive gating rests on ESPHome's start_score latch.
   - Privacy: Raw trace resides only in gitignored .washer-private/; no secrets or unrelated entities are stored.

@@ -460,8 +460,97 @@ def build_report(trace_path: pathlib.Path) -> str:
     curr_lines, curr_segs = summarize_ha_finish(
         curr, min_run_s=ha_params["min_run_s"], finish_offset_s=ha_params["finish_offset_s"]
     )
-    if len(curr_segs) != 1 or not curr_segs[0]["eligible"]:
-        raise AssertionError(f"Expected 1 clean completed eligible cycle under revised YAML, got: {curr_segs}")
+    dec20_load1_end = datetime.datetime(2026, 12, 20, 18, 40, 0, tzinfo=TZ_PT).timestamp()
+    load1_segs = [s for s in curr_segs if s["on"] < dec20_load1_end]
+    if len(load1_segs) != 1 or not load1_segs[0]["eligible"]:
+        raise AssertionError(f"Expected 1 clean eligible Dec 20 Load 1 cycle under current YAML, got: {load1_segs}")
+
+    ota_ts = datetime.datetime(2026, 12, 21, 3, 48, 42, tzinfo=datetime.timezone.utc).timestamp()
+    has_post_ota = bool(mean1m) and mean1m[-1][0] >= ota_ts
+    post_ota_report = []
+    if has_post_ota:
+        post_mean_raw = [(ts, v) for ts, v in mean1m if ts >= ota_ts]
+        post_mean_vals = [v for _, v in post_mean_raw if v is not None]
+        post_vib1s_vals = [(ts, v) for ts, v in vib1s if ts >= ota_ts and v is not None]
+        post_curr = _run_from_params(post_mean_raw)
+        if post_curr["events"] or post_curr["running_at_end"]:
+            raise AssertionError(f"Expected 0 post-OTA detections under current YAML, got: {post_curr}")
+
+        # Trace exact start_score peak post-OTA
+        score = 0.0
+        max_score = 0.0
+        for _, v in post_mean_raw:
+            if v is None:
+                score = 0.0
+            elif v >= params["start_enter"] or (score > 0.0 and v >= params["start_hold"]):
+                score = min(params["start_target"], score + params["start_step_up"])
+            elif score > 0.0 and v >= params["start_dip"]:
+                score = max(0.0, score - params["start_step_dip"])
+            else:
+                score = max(0.0, score - params["start_step_down"])
+            if score > max_score:
+                max_score = score
+
+        post_cad_1m = analyze_cadence(post_mean_raw, float(params["send_every"]), params["send_every"] * 1.5)
+        post_non_num = [(ts, v) for ts, v in post_mean_raw if v is None]
+        sorted_pm = sorted(post_mean_vals)
+        peak_ts, peak_val = max(((ts, v) for ts, v in post_mean_raw if v is not None), key=lambda x: x[1])
+
+        post_ota_report.append("")
+        post_ota_report.append(
+            f"--- Post-OTA Overnight Audit ({fmt_ts(ota_ts)} .. {fmt_ts(mean1m[-1][0])}) ---"
+        )
+        post_ota_report.append(
+            f"Post-OTA 1m_mean: {len(post_mean_raw)} rows ({len(post_mean_vals)} numeric, "
+            f"non_numeric={len(post_non_num)}, gaps(>{params['send_every']*1.5:.1f}s)={len(post_cad_1m['gaps'])}), "
+            f"1s numeric={len(post_vib1s_vals)}"
+        )
+        for a, b, dt in post_cad_1m["gaps"]:
+            post_ota_report.append(f"  post-OTA 1m_mean gap: {fmt_ts(a)} -> {fmt_ts(b)} (dt={dt:.2f}s)")
+        post_ota_report.append(
+            f"  1m_mean quantiles: p50={sorted_pm[len(sorted_pm)//2]:.4f}g, "
+            f"p90={sorted_pm[int(0.90*(len(sorted_pm)-1))]:.4f}g, "
+            f"p95={sorted_pm[int(0.95*(len(sorted_pm)-1))]:.4f}g, "
+            f"max={peak_val:.4f}g at {fmt_ts(peak_ts)}"
+        )
+        thr_parts = []
+        for thr in (0.12, 0.13, 0.14, 0.15, 0.16, 0.18):
+            cnt = sum(1 for v in post_mean_vals if v >= thr)
+            thr_parts.append(f">={thr:.2f}g:{cnt*params['send_every']}s")
+        post_ota_report.append("  Time above 1m_mean thresholds: " + ", ".join(thr_parts))
+        post_ota_report.append(
+            f"  Current YAML detector post-OTA: max_start_score={max_score:.1f}s/<{int(params['start_target'])}s, "
+            f"latched_runs=0, ha_guard_triggered=0 (never latched ON, so HA {int(ha_params['min_run_s'])}s guard was never reached)"
+        )
+
+        def _win_stats(label: str, start_pt: tuple, end_pt: tuple) -> str:
+            ta = datetime.datetime(*start_pt, tzinfo=TZ_PT).timestamp()
+            tb = datetime.datetime(*end_pt, tzinfo=TZ_PT).timestamp()
+            m_vals = sorted(v for ts, v in mean1m if v is not None and ta <= ts < tb)
+            s_vals = [v for ts, v in vib1s if v is not None and ta <= ts < tb]
+            if not m_vals or not s_vals:
+                return f"  {label}: missing samples"
+            mu = sum(s_vals) / len(s_vals)
+            sd = statistics.stdev(s_vals) if len(s_vals) > 1 else 0.0
+            cv = sd / mu if mu > 0 else 0.0
+            w15 = [sum(s_vals[i : i + 15]) / 15.0 for i in range(0, max(1, len(s_vals) - 14))]
+            return (
+                f"  {label} [{fmt_ts(ta)} .. {fmt_ts(tb)}]: "
+                f"1m(med={m_vals[len(m_vals)//2]:.4f}g p90={m_vals[int(0.90*(len(m_vals)-1))]:.4f}g max={m_vals[-1]:.4f}g), "
+                f"1s(mean={mu:.4f}g cv={cv:.3f} w15_max={max(w15):.4f}g max={max(s_vals):.4f}g)"
+            )
+
+        post_ota_report.append("  Overlapping elevated-amplitude & baseline windows (unconfirmed ground-truth labels):")
+        for lbl, a_pt, b_pt in (
+            ("Dec20_daytime_idle", (2026, 12, 20, 12, 0, 0), (2026, 12, 20, 15, 0, 0)),
+            ("Gap_1_to_2", (2026, 12, 20, 18, 22, 0), (2026, 12, 20, 18, 43, 30)),
+            ("Post_Load2_preOTA", (2026, 12, 20, 19, 27, 0), (2026, 12, 20, 19, 48, 30)),
+            ("Post_OTA_Candidate_W1", (2026, 12, 20, 19, 49, 11), (2026, 12, 20, 20, 11, 21)),
+            ("Post_OTA_Candidate_W2", (2026, 12, 20, 20, 11, 30), (2026, 12, 20, 20, 45, 0)),
+            ("Post_OTA_W3", (2026, 12, 20, 20, 45, 0), (2026, 12, 20, 22, 45, 0)),
+            ("Post_OTA_overnight", (2026, 12, 21, 0, 0, 0), (2026, 12, 21, 5, 52, 29)),
+        ):
+            post_ota_report.append(_win_stats(lbl, a_pt, b_pt))
 
     out = []
     out.append("=== Washermonitor Real-History Replay Summary (Non-Secret Aggregates) ===")
@@ -474,7 +563,8 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"delayed_on={int(params['on_delay_s'])}s, delayed_off={int(params['off_delay_s'])}s"
     )
     out.append(
-        f"  HA YAML:  min_run_guard>={int(ha_params['min_run_s'])}s, finish_offset=-{int(ha_params['finish_offset_s'])}s"
+        f"  HA YAML:  min_run_guard>={int(ha_params['min_run_s'])}s (note: includes ESP {int(params['off_delay_s'])}s delayed_off in normal mode), "
+        f"finish_offset=-{int(ha_params['finish_offset_s'])}s"
     )
     out.append(
         f"Trace span (1m_mean): {fmt_ts(mean1m[0][0])} .. {fmt_ts(mean1m[-1][0])} "
@@ -502,7 +592,7 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"median_diff={win_chk['median_abs_diff']:.5f}g, p95={win_chk['p95_abs_diff']:.5f}g, max={win_chk['max_abs_diff']:.5f}g"
     )
     out.append("")
-    out.append("--- Pre-Load Baseline & Non-Load Spikes (2026-12-10 .. 2026-12-20 17:37 PT) ---")
+    out.append(f"--- Pre-Load Baseline & Non-Load Spikes ({fmt_ts(mean1m[0][0])} .. 2026-12-20 17:37 PT) ---")
     for day in sorted(daily):
         vals = sorted(daily[day])
         n = len(vals)
@@ -515,9 +605,10 @@ def build_report(trace_path: pathlib.Path) -> str:
         f"(max={max(v for _, v in spikes):.4f}g at {fmt_ts(max(spikes, key=lambda x: x[1])[0])})"
     )
     out.append(
-        f"  False starts across Dec 10 .. Dec 20 17:37 PT: "
+        f"  False starts across {fmt_ts(mean1m[0][0])} .. Dec 20 17:37 PT: "
         f"PR9={len(pre_pr9['events'])}, PR16_300s={len(pre_pr16['events'])}, CurrentYAML_{int(params['start_target'])}s={len(pre_curr['events'])}"
     )
+    out.extend(post_ota_report)
     out.append("")
     out.append("--- Observed Live HA Entities ---")
     for ts, st in by_ent["binary_sensor.washing_machine_running"]:
@@ -549,14 +640,17 @@ def build_report(trace_path: pathlib.Path) -> str:
     out.append("")
     out.append("--- False-Start Ground-Truth Limits & Privacy ---")
     out.append(
-        "  - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10 onward), "
+        "  - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10/11 onward), "
         "binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no external "
-        "manual laundry log exists for Dec 10-19 (where max 1m_mean was 0.151g, consistent with idle/bumps). "
-        "Undetected low-vibration cycles prior to Dec 10 are outside the empirical window."
+        "manual laundry log or per-axis raw acceleration exists in HA recorder (raw_accel_* are internal: true). "
+        "Post-OTA elevated windows (e.g. W1 19:49:11-20:11:21 PT, max 0.1551g) overlap in amplitude and 1s CV/kurtosis "
+        "with pre-OTA Gap_1_to_2 (18:22-18:43:30 PT, max 0.1567g) and Post_Load2_preOTA (19:27-19:48:30 PT, max 0.1688g); "
+        "do not assign delicates vs adjacent-dryer labels without user timing confirmation."
     )
     out.append(
-        "  - Completeness caveat: Any segment shown as INCOMPLETE AT TRACE END has not yet completed "
-        "its 10-min delayed_off in the exported snapshot; do not treat projected finish as observed completion."
+        f"  - Guard/off-delay caveat: HA washer_finished guard is {int(ha_params['min_run_s'])}s total ON duration, "
+        f"which includes ESPHome's {int(params['off_delay_s'])}s delayed_off in normal mode; any normal-mode ESP latch "
+        "satisfies HA >= 300s, so false-positive gating rests on ESPHome's start_score latch."
     )
     out.append("  - Privacy: Raw trace resides only in gitignored .washer-private/; no secrets or unrelated entities are stored.")
     return "\n".join(out) + "\n"
