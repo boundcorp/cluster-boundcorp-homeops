@@ -2,8 +2,8 @@
 #
 # One load = one cycle. Detection runs on-device:
 #   - 1-minute mean of the vibration magnitude (sliding window of 60 x 1 s samples)
-#   - start: dip-tolerant 5-minute accumulator (enter >= 0.18 g, continue >= 0.16 g,
-#     mild dip [0.14, 0.16) decays -0.5x, idle < 0.14 g decays -2x; target 300 s)
+#   - start: dip-tolerant 2-minute accumulator (enter >= 0.18 g, continue >= 0.16 g,
+#     mild dip [0.14, 0.16) decays -0.5x, idle < 0.14 g decays -2x; target 120 s)
 #   - continue > 0.25 g, off < 0.20 g (hysteresis in between), then 10 min off delay
 #   - rejects quick handling bumps, short tilts, and observed baseline drift (~0.10 g)
 #   - off delay 10 min (pauses inside a real load are 6-8 min)
@@ -14,7 +14,7 @@
 # Previous YAML (flashed Jan 2025): washermonitor.yaml.bak-20261125 next to this file.
 
 # NOTE: no dollar-brace substitutions on purpose: Flux post-build envsubst runs over this ConfigMap.
-# Thresholds: start >= 0.18 g / hold >= 0.16 g (300 s); continue > 0.25 g / off < 0.20 g;
+# Thresholds: start >= 0.18 g / hold >= 0.16 g (120 s); continue > 0.25 g / off < 0.20 g;
 # off delay 600000 ms (10 min); test on/off delays 30000 ms / 20000 ms.
 
 esphome:
@@ -208,14 +208,14 @@ sensor:
       - lambda: |-
           // Advance dip-tolerant start accumulator once per 5s emitted 1-minute mean.
           // Enter >= 0.18g, continue >= 0.16g (+5s), mild dip [0.14, 0.16) (-2.5s),
-          // idle < 0.14g (-10s); latches at 300s.
+          // idle < 0.14g (-10s); latches at 120s.
           if (id(washer_test_mode).state || id(washing_machine_running).state || std::isnan(x)) {
             id(start_score) = 0.0f;
             return;
           }
           float s = id(start_score);
           if (x >= 0.18f || (s > 0.0f && x >= 0.16f)) {
-            s = std::min(300.0f, s + 5.0f);
+            s = std::min(120.0f, s + 5.0f);
           } else if (s > 0.0f && x >= 0.14f) {
             s = std::max(0.0f, s - 2.5f);
           } else {
@@ -224,7 +224,7 @@ sensor:
           id(start_score) = s;
 
 binary_sensor:
-  # Washer running: dip-tolerant 5-minute start and hysteresis on the 1-minute mean + 10 min off delay.
+  # Washer running: dip-tolerant 2-minute start and hysteresis on the 1-minute mean + 10 min off delay.
   # The entity name/id is unchanged so history and HA references keep working.
   - platform: template
     name: "Washing Machine Running"
@@ -234,7 +234,7 @@ binary_sensor:
       if (id(washer_test_mode).state) return true;
       float m = id(washing_machine_vibration_1m).state;
       if (std::isnan(m)) return {};
-      if (!id(washing_machine_running).state) return id(start_score) >= 300.0f;
+      if (!id(washing_machine_running).state) return id(start_score) >= 120.0f;
       if (m > 0.25f) return true;
       if (m < 0.20f) return false;
       return {};  // between the thresholds: hold current state

@@ -1,4 +1,4 @@
-"""Exercise washer YAML's routing and clearing without sending notifications.
+"""Exercise washer YAML's routing, exact minimum run guard, and clearing without sending notifications.
 
 Run with PyYAML and Jinja2 installed: python -m unittest discover -s tests
 """
@@ -59,13 +59,28 @@ class WasherRecipients(unittest.TestCase):
         conditions = self.automations['washer_finished']['conditions']
         self.assertIn({'condition': 'state', 'entity_id': 'input_boolean.needs_dryer', 'state': 'off'}, conditions)
 
-    def test_short_running_period_does_not_count_the_off_delay_as_a_wash(self):
+    def test_exact_minimum_run_guard_accounts_for_10m_off_delay(self):
         condition = self.automations['washer_finished']['conditions'][1]['value_template']
-        now = datetime(2026, 1, 1, 12)
-        for minutes, expected in [(19, False), (20, True)]:
-            trigger = SimpleNamespace(from_state=SimpleNamespace(last_changed=now - timedelta(minutes=minutes)))
-            with self.subTest(minutes=minutes):
+        self.assertIn('>= 900', condition)
+        now = datetime(2026, 1, 1, 12, 0, 0)
+        # 900s = 5 min active ON activity + 10 min (600s) off delay; < 900s rejects brief bumps/handling
+        for seconds, expected in [(600, False), (690, False), (899, False), (900, True), (1080, True), (1800, True)]:
+            trigger = SimpleNamespace(from_state=SimpleNamespace(last_changed=now - timedelta(seconds=seconds)))
+            with self.subTest(seconds=seconds):
                 self.assertEqual(self.render(condition, {'now': lambda: now, 'trigger': trigger}), expected)
+
+    def test_washer_finished_actions_stamp_minus_600_and_enable_needs_dryer(self):
+        actions = self.automations['washer_finished']['actions']
+        now = datetime(2026, 1, 1, 12, 30, 0)
+        rendered = self.render(actions, {'now': lambda: now})
+        self.assertEqual(rendered[0]['action'], 'input_number.set_value')
+        self.assertEqual(rendered[0]['target']['entity_id'], 'input_number.washer_reminders_sent')
+        self.assertEqual(rendered[0]['data']['value'], 0)
+        self.assertEqual(rendered[1]['action'], 'input_datetime.set_datetime')
+        self.assertEqual(rendered[1]['target']['entity_id'], 'input_datetime.washer_finished_at')
+        self.assertEqual(rendered[1]['data']['timestamp'], int(now.timestamp()) - 600)
+        self.assertEqual(rendered[2]['action'], 'input_boolean.turn_on')
+        self.assertEqual(rendered[2]['target']['entity_id'], 'input_boolean.needs_dryer')
 
     def test_clearing_both_tags_on_both_phones(self):
         for automation, tag in [('washer_cleared', 'washer_needs_dryer'), ('washer_notification_action', 'washer_needs_dryer_test')]:
