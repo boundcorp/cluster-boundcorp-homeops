@@ -1,17 +1,17 @@
 === Washermonitor Real-History Replay Summary (Non-Secret Aggregates) ===
 Config verified: kubernetes/apps/home/esphome/config/washermonitor.yaml
   1s update_interval=1s, 1m_mean update_interval=1s, sliding_window=60, send_every=5
-Trace span (1m_mean): 2026-12-10 04:12:01 PT (12:12:01Z) .. 2026-12-20 18:25:42 PT (02:25:42Z) (10.59 days, 183014 samples)
+Trace span (1m_mean): 2026-12-10 04:12:01 PT (12:12:01Z) .. 2026-12-20 18:36:27 PT (02:36:27Z) (10.60 days, 183143 samples)
 
 --- Emitted Sample Cadence & Gap/Unavailable Audit ---
-sensor.washing_machine_vibration: 911025 rows, dt~1s (99.555% rounded 1s, median=1.000s), top_dt=[(1, 906968), (2, 4045), (0, 6), (3, 3), (110, 1), (46, 1)], non_numeric=1, gaps(>3s)=2
-sensor.washermonitor_washing_machine_vibration_1m_mean: 183014 rows, dt~5s (99.997% rounded 5s, median=5.000s), top_dt=[(5, 183008), (10, 2), (111, 1), (46, 1), (2, 1)], non_numeric=1, gaps(>7.5s)=4
+sensor.washing_machine_vibration: 911630 rows, dt~1s (99.551% rounded 1s, median=1.000s), top_dt=[(1, 907532), (2, 4086), (0, 6), (3, 3), (110, 1), (46, 1)], non_numeric=1, gaps(>3s)=2
+sensor.washermonitor_washing_machine_vibration_1m_mean: 183143 rows, dt~5s (99.997% rounded 5s, median=5.000s), top_dt=[(5, 183137), (10, 2), (111, 1), (46, 1), (2, 1)], non_numeric=1, gaps(>7.5s)=4
   unavailable/non-numeric sample: 2026-12-19 12:40:28 PT (20:40:28Z) -> 'unavailable'
   1m_mean gap: 2026-12-17 05:17:11 PT (13:17:11Z) -> 2026-12-17 05:17:21 PT (13:17:21Z) (dt=9.99s)
   1m_mean gap: 2026-12-19 12:38:37 PT (20:38:37Z) -> 2026-12-19 12:40:28 PT (20:40:28Z) (dt=111.25s)
   1m_mean gap: 2026-12-19 12:40:28 PT (20:40:28Z) -> 2026-12-19 12:41:14 PT (20:41:14Z) (dt=46.44s)
   1m_mean gap: 2026-12-19 19:43:42 PT (03:43:42Z) -> 2026-12-19 19:43:52 PT (03:43:52Z) (dt=10.00s)
-Window cross-check (trailing 60x1s vs 1m_mean, n=2432): median_diff=0.00169g, p95=0.04138g, max=0.15934g
+Window cross-check (trailing 60x1s vs 1m_mean, n=2561): median_diff=0.00175g, p95=0.03924g, max=0.15934g
 
 --- Pre-Load Baseline & Non-Load Spikes (2026-12-10 .. 2026-12-20 17:37 PT) ---
   2026-12-10: n=14256 median=0.0488g p90=0.0558g max=0.0679g
@@ -34,21 +34,25 @@ Window cross-check (trailing 60x1s vs 1m_mean, n=2432): median_diff=0.00169g, p9
   binary_sensor.washing_machine_running: 2026-12-20 17:54:32 PT (01:54:32Z) -> on
   binary_sensor.washing_machine_running: 2026-12-20 18:13:22 PT (02:13:22Z) -> off
   binary_sensor.washing_machine_running: 2026-12-20 18:18:27 PT (02:18:27Z) -> on
-  sensor.washermonitor_washer_display_state: 30 transitions, latest=2026-12-20 18:25:27 PT (02:25:27Z) -> WASHING 7m
+  binary_sensor.washing_machine_running: 2026-12-20 18:31:17 PT (02:31:17Z) -> off
+  sensor.washermonitor_washer_display_state: 36 transitions, latest=2026-12-20 18:31:18 PT (02:31:18Z) -> IDLE
 
 --- Detector Comparison (Old PR #9 vs Tuned Start + Restored Continue/Off) ---
 1) Old PR #9 (m>0.25 start, DelayedOn 600s -> DelayedOff 600s, continue>0.25/off<0.20)
   ON  2026-12-20 17:54:32 PT (01:54:32Z) (latched)
   OFF 2026-12-20 18:13:22 PT (02:13:22Z) (delayed_off_expired)
   ON  2026-12-20 18:18:27 PT (02:18:27Z) (latched)
+  OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired)
   segment ON 2026-12-20 17:54:32 PT (01:54:32Z) -> OFF 2026-12-20 18:13:22 PT (02:13:22Z) (delayed_off_expired), dur=18m50s (1130s), ha_1200s_guard=BLOCKED (<1200s)
-  ongoing ON 2026-12-20 18:18:27 PT (02:18:27Z) -> pending OFF due at 2026-12-20 18:31:17 PT (02:31:17Z) (projected dur=12m50s (770s), ha_1200s_guard=WOULD BLOCK (<1200s), projected finished_at=2026-12-20 18:21:17 PT (02:21:17Z); INCOMPLETE AT TRACE END 2026-12-20 18:25:42 PT (02:25:42Z))
+  segment ON 2026-12-20 18:18:27 PT (02:18:27Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=12m50s (770s), ha_1200s_guard=BLOCKED (<1200s)
 2) New HEAD (start_score 300s, DelayedOn 0s -> DelayedOff 600s, RESTORED continue>0.25/off<0.20)
   ON  2026-12-20 17:42:42 PT (01:42:42Z) (latched)
-  ongoing ON 2026-12-20 17:42:42 PT (01:42:42Z) -> pending OFF due at 2026-12-20 18:31:17 PT (02:31:17Z) (projected dur=48m35s (2915s), ha_1200s_guard=WOULD PASS, projected finished_at=2026-12-20 18:21:17 PT (02:21:17Z); INCOMPLETE AT TRACE END 2026-12-20 18:25:42 PT (02:25:42Z))
+  OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired)
+  segment ON 2026-12-20 17:42:42 PT (01:42:42Z) -> OFF 2026-12-20 18:31:17 PT (02:31:17Z) (delayed_off_expired), dur=48m35s (2915s), ha_1200s_guard=PASS, finished_at=2026-12-20 18:21:17 PT (02:21:17Z)
 3) Ref only (start_score 300s, DelayedOn 0s -> DelayedOff 600s, lowered continue>=0.18/off<0.16)
   ON  2026-12-20 17:42:42 PT (01:42:42Z) (latched)
-  ongoing ON 2026-12-20 17:42:42 PT (01:42:42Z) -> pending OFF due at 2026-12-20 18:31:22 PT (02:31:22Z) (projected dur=48m40s (2920s), ha_1200s_guard=WOULD PASS, projected finished_at=2026-12-20 18:21:22 PT (02:21:22Z); INCOMPLETE AT TRACE END 2026-12-20 18:25:42 PT (02:25:42Z))
+  OFF 2026-12-20 18:31:22 PT (02:31:22Z) (delayed_off_expired)
+  segment ON 2026-12-20 17:42:42 PT (01:42:42Z) -> OFF 2026-12-20 18:31:22 PT (02:31:22Z) (delayed_off_expired), dur=48m40s (2920s), ha_1200s_guard=PASS, finished_at=2026-12-20 18:21:22 PT (02:21:22Z)
 
 --- False-Start Ground-Truth Limits & Privacy ---
   - Ground-truth limits: HA recorder retention covers ~10.6 days (2026-12-10 onward), binary_sensor.washing_machine_running history starts 2026-12-19 12:40 PT, and no external manual laundry log exists for Dec 10-19 (where max 1m_mean was 0.151g, consistent with idle/bumps). Undetected low-vibration cycles prior to Dec 10 are outside the empirical window.

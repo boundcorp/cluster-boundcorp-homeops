@@ -60,6 +60,9 @@ last 72 h (from Sun 11-22 18:04): old logic = 22 ON transitions; new logic = 13 
 ## Safe OTA & Rollback Procedure
 1. Merge PR to `main` and confirm Flux reconciles ConfigMap `esphome-washermonitor` (`flux reconcile ks ...` / check `esphome` pod `/config/washermonitor.yaml`).
 2. **Pre-OTA safety gate**: confirm in HA that `binary_sensor.washing_machine_running` is `off` and `input_boolean.needs_dryer` is `off` (or wait until active laundry finishes and clothes are moved so no `washer_finished` transition or `needs_dryer` notification is missed across reboot).
-3. Compile and upload OTA from the `esphome` pod (`esphome run /config/washermonitor.yaml --device washermonitor.local` or ESPHome UI).
+3. Compile and upload OTA from the `esphome` pod (`esphome run /config/washermonitor.yaml --device 10.20.30.43` or ESPHome UI).
 4. Post-OTA check: confirm `binary_sensor.washing_machine_running` publishes `off`, `number.washermonitor_washer_post_finish_lcd_hours` defaults to `12`, and `sensor.washermonitor_washer_display_state` tracks `IDLE`/`DONE`/`WASHING`/`NEEDS DRYER`.
 5. **Rollback**: `git revert <commit>` and push to `main`, wait for Flux ConfigMap reload (or restart `home/esphome` pod if needed for subPath mount update), then re-run OTA from `/config/washermonitor.yaml`.
+
+### Completed Dec 20 load verification (02:36 UTC export)
+Exact 17:35–18:35 PT trace is included in the washer-only export. New detector gives one ON segment 17:42:42–18:31:17 PT (2915 s), passing the unchanged HA 1200 s guard, with finished_at 18:21:17 PT. Live old firmware produced two blocked segments (1130 s and 770 s). The 18:03:22–18:08:27 pause was ~5 minutes, not over 10; old delayed_on prevented timely cancellation of delayed_off. Live helpers confirmed the missed finish (needs_dryer off, finish timestamp stale). Replaying the corrected detector passes the finish conditions; it does not retroactively restore live HA state.
