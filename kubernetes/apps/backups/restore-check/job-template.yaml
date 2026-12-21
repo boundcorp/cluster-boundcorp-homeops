@@ -1,0 +1,154 @@
+---
+# Manual one-shot isolated restore verification template (NOT included in kustomization.yaml).
+# Review deployment plan before running; replace SET_PREFIX, SNAPSHOT_RELPATH, PVC_NAME, and optional MANIFEST_VERSION_ID.
+# Scratch files in the isolated pod are never connected to production apps or live PVCs.
+# ttlSecondsAfterFinished is intentionally omitted so restored scratch artifacts are retained without autodeletion.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pvc-restore-check-manual
+  namespace: backups
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      initContainers:
+        - name: download-snapshot
+          image: public.ecr.aws/lambda/python:3.12@sha256:9935ca3dbb043ffd9655914870cb24ee6700649cb69782761c630a5c4d490eb6
+          envFrom:
+            - secretRef:
+                name: pvc-backup-s3
+          env:
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+            - name: AWS_DEFAULT_REGION
+              value: eu-north-1
+            - name: AWS_MAX_ATTEMPTS
+              value: "5"
+            - name: SET_PREFIX
+              value: "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs/sets/REPLACE_DATE/REPLACE_RUN_ID"
+            - name: MANIFEST_VERSION_ID
+              value: ""
+            - name: SNAPSHOT_RELPATH
+              value: "snapshots/home-assistant-config/REPLACE_ARCHIVE_NAME"
+            - name: PVC_NAME
+              value: "home-assistant-config"
+          command:
+            - /var/lang/bin/python3
+            - -c
+            - |
+              import os, re, sys
+              sys.path.insert(0, "/scripts")
+              from pathlib import Path
+              import restore_verify
+
+              set_prefix = os.environ["SET_PREFIX"].rstrip("/")
+              rel = os.environ["SNAPSHOT_RELPATH"]
+              pvc = os.environ["PVC_NAME"]
+              m_vid = os.environ.get("MANIFEST_VERSION_ID", "").strip()
+
+              if not rel.startswith(f"snapshots/{pvc}/") or ".." in rel or "\\" in rel or rel.startswith("/"):
+                  raise SystemExit(f"ERROR: Unsafe SNAPSHOT_RELPATH: {rel!r}")
+              if not re.fullmatch(r"[A-Za-z0-9_./-]+", rel):
+                  raise SystemExit(f"ERROR: Invalid characters in SNAPSHOT_RELPATH: {rel!r}")
+              if not set_prefix.startswith("s3://") or "REPLACE_" in set_prefix or "REPLACE_" in rel:
+                  raise SystemExit("ERROR: SET_PREFIX and SNAPSHOT_RELPATH placeholders must be replaced")
+
+              scratch_work = Path("/scratch/work")
+              scratch_work.mkdir(mode=0o700, exist_ok=True)
+              os.chmod(scratch_work, 0o700)
+              info = restore_verify.download_snapshot_set(
+                  pvc_name=pvc,
+                  set_prefix=set_prefix,
+                  scratch_set_dir=scratch_work / "set",
+                  manifest_version_id=(m_vid if m_vid and not m_vid.startswith("REPLACE_") else None),
+                  expected_relpath=rel,
+              )
+              print(f"Downloaded pinned snapshot: {info['s3_key']} version={info['s3_version_id']} bytes={info['bytes']}")
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: verify-restore
+          image: ghcr.io/blakeblackshear/frigate:0.18.2@sha256:fd60f99ffd4eb6c42360ed4e14953e270586f239309ab3983e55b2e97ffac09a
+          env:
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+            - name: PVC_NAME
+              value: "home-assistant-config"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              python3 /scripts/restore_verify.py \
+                --pvc "$PVC_NAME" \
+                --local-set-dir /scratch/work/set \
+                --scratch-dir /scratch/work/verified
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: pvc-backup-scripts
+            defaultMode: 0555
+        - name: scratch
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi

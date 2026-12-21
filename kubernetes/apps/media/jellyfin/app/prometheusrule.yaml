@@ -1,0 +1,46 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jellyfin-backup-alerts
+  namespace: media
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homeops-jellyfin-backup
+      rules:
+        - alert: JellyfinBackupPodFailed
+          expr: |
+            kube_pod_status_phase{namespace="media", pod=~"jellyfin-backup-.*", phase="Failed"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Jellyfin backup pod failed (even if retry succeeded): {{ $labels.pod }}"
+            description: "Pod media/{{ $labels.pod }} entered Failed phase. Inspect jellyfin-backup logs."
+        - alert: JellyfinBackupJobFailed
+          expr: |
+            kube_job_failed{namespace="media", job_name=~"jellyfin-backup-.*", condition="true"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Jellyfin backup job failed: {{ $labels.job_name }}"
+            description: "CronJob media/jellyfin-backup job {{ $labels.job_name }} failed after retries."
+        - alert: JellyfinBackupStale
+          expr: |
+            (
+              (time() - kube_cronjob_status_last_successful_time{namespace="media", cronjob="jellyfin-backup"}) > 36 * 3600
+            )
+            or
+            (
+              kube_cronjob_info{namespace="media", cronjob="jellyfin-backup"}
+              unless on(namespace, cronjob) kube_cronjob_status_last_successful_time{namespace="media", cronjob="jellyfin-backup"}
+            )
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Jellyfin backup is stale (>36h since last successful run)"
+            description: "CronJob media/jellyfin-backup has not completed successfully in more than 36 hours."
