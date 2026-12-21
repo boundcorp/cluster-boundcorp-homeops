@@ -2,14 +2,16 @@ name: Washer reminder tests
 on:
   pull_request:
     paths:
+      - 'kubernetes/apps/home/esphome/config/washermonitor.yaml'
       - 'kubernetes/apps/home/home-assistant/app/packages/washer.yaml'
-      - 'tests/test_washer_recipients.py'
+      - 'tests/**'
       - '.github/workflows/washer-tests.yaml'
   push:
     branches: [main]
     paths:
+      - 'kubernetes/apps/home/esphome/config/washermonitor.yaml'
       - 'kubernetes/apps/home/home-assistant/app/packages/washer.yaml'
-      - 'tests/test_washer_recipients.py'
+      - 'tests/**'
       - '.github/workflows/washer-tests.yaml'
 jobs:
   test:

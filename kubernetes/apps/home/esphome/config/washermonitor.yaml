@@ -2,16 +2,20 @@
 #
 # One load = one cycle. Detection runs on-device:
 #   - 1-minute mean of the vibration magnitude (sliding window of 60 x 1 s samples)
-#   - start: 1-minute mean above 0.25 g for 10 minutes; continue at 0.20 g
-#   - high start delay rejects the observed long decay after the stick is handled
+#   - start: dip-tolerant 5-minute accumulator (enter >= 0.18 g, continue >= 0.16 g,
+#     mild dip [0.14, 0.16) decays -0.5x, idle < 0.14 g decays -2x; target 300 s)
+#   - continue > 0.25 g, off < 0.20 g (hysteresis in between), then 10 min off delay
+#   - rejects quick handling bumps, short tilts, and observed baseline drift (~0.10 g)
 #   - off delay 10 min (pauses inside a real load are 6-8 min)
 # Persistent "needs dryer" state is owned by Home Assistant (input_boolean.needs_dryer,
 # input_datetime.washer_finished_at; see home-assistant/config/packages/washer.yaml).
 # The screen only mirrors it, and button A clears it through a HA action.
+# After clearing, the screen dims to 40% showing DONE Xh Ym ago for configurable hours (default 12 h).
 # Previous YAML (flashed Jan 2025): washermonitor.yaml.bak-20261125 next to this file.
 
 # NOTE: no dollar-brace substitutions on purpose: Flux post-build envsubst runs over this ConfigMap.
-# Thresholds: start 0.25 g, continue 0.20 g; off delay 600000 ms (10 min); test off delay 20000 ms.
+# Thresholds: start >= 0.18 g / hold >= 0.16 g (300 s); continue > 0.25 g / off < 0.20 g;
+# off delay 600000 ms (10 min); test on/off delays 30000 ms / 20000 ms.
 
 esphome:
   name: washermonitor
@@ -60,10 +64,13 @@ globals:
   - id: washing_since
     type: time_t
     initial_value: "0"
+  - id: start_score
+    type: float
+    initial_value: "0.0"
   - id: test_used
     type: bool
     initial_value: "false"
-  - id: ui_state # 0 idle, 1 washing, 2 needs dryer
+  - id: ui_state # 0 idle, 1 washing, 2 needs dryer, 3 done
     type: int
     initial_value: "0"
   - id: ui_elapsed
@@ -197,9 +204,27 @@ sensor:
       - sliding_window_moving_average:
           window_size: 60
           send_every: 5
+    on_value:
+      - lambda: |-
+          // Advance dip-tolerant start accumulator once per 5s emitted 1-minute mean.
+          // Enter >= 0.18g, continue >= 0.16g (+5s), mild dip [0.14, 0.16) (-2.5s),
+          // idle < 0.14g (-10s); latches at 300s.
+          if (id(washer_test_mode).state || id(washing_machine_running).state || std::isnan(x)) {
+            id(start_score) = 0.0f;
+            return;
+          }
+          float s = id(start_score);
+          if (x >= 0.18f || (s > 0.0f && x >= 0.16f)) {
+            s = std::min(300.0f, s + 5.0f);
+          } else if (s > 0.0f && x >= 0.14f) {
+            s = std::max(0.0f, s - 2.5f);
+          } else {
+            s = std::max(0.0f, s - 10.0f);
+          }
+          id(start_score) = s;
 
 binary_sensor:
-  # Washer running: sustained start and hysteresis on the 1-minute mean + 10 min off delay.
+  # Washer running: dip-tolerant 5-minute start and hysteresis on the 1-minute mean + 10 min off delay.
   # The entity name/id is unchanged so history and HA references keep working.
   - platform: template
     name: "Washing Machine Running"
@@ -209,24 +234,25 @@ binary_sensor:
       if (id(washer_test_mode).state) return true;
       float m = id(washing_machine_vibration_1m).state;
       if (std::isnan(m)) return {};
-      // Before latching, require the start threshold continuously.
-      if (!id(washing_machine_running).state) return m > 0.25;
-      if (m > 0.25) return true;
-      if (m < 0.20) return false;
+      if (!id(washing_machine_running).state) return id(start_score) >= 300.0f;
+      if (m > 0.25f) return true;
+      if (m < 0.20f) return false;
       return {};  // between the thresholds: hold current state
     filters:
       - delayed_on: !lambda |-
-          return id(washer_test_mode).state ? 30000 : 600000;
+          return id(washer_test_mode).state ? 30000 : 0;
       - delayed_off: !lambda |-
           // Publish the initial idle state immediately after boot.
           if (!id(washing_machine_running).has_state()) return 0;
           return id(test_used) ? 20000 : 600000;
     on_press:
       - lambda: |-
+          id(start_score) = 0.0f;
           id(washing_since) = id(ha_time).now().is_valid() ? id(ha_time).now().timestamp : 0;
           id(wake_until) = millis() + 15000;
     on_release:
       - lambda: |-
+          id(start_score) = 0.0f;
           id(test_used) = false;
           id(wake_until) = millis() + 15000;
 
@@ -235,6 +261,10 @@ binary_sensor:
     id: ha_needs_dryer
     entity_id: input_boolean.needs_dryer
     internal: true
+    on_release:
+      - lambda: |-
+          // Dim to post-finish DONE view right away instead of holding 100% wake.
+          id(wake_until) = 0;
 
   # Buttons (M5Stick-C: A = GPIO37 front, B = GPIO39 side; input only, external pull-up)
   - platform: gpio
@@ -249,7 +279,11 @@ binary_sensor:
       - delayed_on: 30ms
     on_press:
       - lambda: |-
-          id(wake_until) = millis() + 15000;
+          if (!id(ha_needs_dryer).has_state() || !id(ha_needs_dryer).state) {
+            id(wake_until) = millis() + 15000;
+          } else {
+            id(wake_until) = 0;
+          }
       - script.execute: clear_needs_dryer
 
   - platform: gpio
@@ -292,6 +326,25 @@ switch:
     turn_on_action:
       - lambda: |-
           id(test_used) = true;
+          id(start_score) = 0.0f;
+    turn_off_action:
+      - lambda: |-
+          if (!id(washing_machine_running).state) id(test_used) = false;
+
+number:
+  - platform: template
+    name: "Washer Post-Finish LCD Hours"
+    id: washer_post_finish_hours
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: "h"
+    min_value: 0
+    max_value: 48
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 12
 
 button:
   # TEST: runs exactly the same script as physical button A
@@ -332,30 +385,64 @@ script:
             else snprintf(b, sizeof b, "%ldm", s / 60);
             return std::string(b);
           };
+          double fin = 0.0;
+          bool has_fin = false;
+          std::string ts = id(ha_finished_ts).state;
+          if (!ts.empty() && ts != "unknown" && ts != "unavailable") {
+            const char *cstr = ts.c_str();
+            char *end = nullptr;
+            double parsed = strtod(cstr, &end);
+            bool full_parse = end != nullptr && end != cstr &&
+                ts.find('x') == std::string::npos && ts.find('X') == std::string::npos;
+            if (full_parse) {
+              while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+              full_parse = (*end == '\0');
+            }
+            if (full_parse && std::isfinite(parsed) && parsed > 1e9) {
+              fin = parsed;
+              has_fin = true;
+            }
+          }
+
           int st = 0;
           std::string el = "";
           if (id(washing_machine_running).state) {
             st = 1;
             // time may not have been synced when the cycle started (or the ESP rebooted mid-cycle)
             if (now.is_valid() && id(washing_since) <= 0) id(washing_since) = now.timestamp;
-            if (now.is_valid() && id(washing_since) > 0) el = fmt(now.timestamp - id(washing_since));
+            if (now.is_valid() && id(washing_since) > 0) {
+              double wash_el = (double) now.timestamp - (double) id(washing_since);
+              if (wash_el >= -60.0 && wash_el < 2147483647.0) el = fmt((long) wash_el);
+            }
           } else if (id(ha_needs_dryer).has_state() && id(ha_needs_dryer).state) {
             st = 2;
-            std::string ts = id(ha_finished_ts).state;
-            if (now.is_valid() && !ts.empty() && ts != "unknown" && ts != "unavailable") {
-              double fin = atof(ts.c_str());
-              if (fin > 1e9) el = fmt((long) (now.timestamp - fin));
+            if (now.is_valid() && has_fin) {
+              double age_d = (double) now.timestamp - fin;
+              if (age_d >= -60.0 && age_d < 2147483647.0) el = fmt((long) age_d);
+            }
+          } else if (id(ha_needs_dryer).has_state() && !id(ha_needs_dryer).state && now.is_valid() && has_fin) {
+            if (id(washing_since) <= 0 || fin >= (double) id(washing_since)) {
+              float hours = id(washer_post_finish_hours).has_state() && std::isfinite(id(washer_post_finish_hours).state)
+                  ? id(washer_post_finish_hours).state : 12.0f;
+              long limit_s = hours > 0.0f ? (long) lroundf(hours * 3600.0f) : 0;
+              double age_d = (double) now.timestamp - fin;
+              if (limit_s > 0 && age_d >= -60.0 && age_d < (double) limit_s) {
+                st = 3;
+                el = fmt((long) age_d);
+              }
             }
           }
           id(ui_state) = st;
           id(ui_elapsed) = el;
-          const char *names[] = {"IDLE", "WASHING", "NEEDS DRYER"};
+          const char *names[] = {"IDLE", "WASHING", "NEEDS DRYER", "DONE"};
           std::string desc = names[st];
           if (!el.empty()) desc += " " + el;
           if (id(washer_display_state).state != desc) id(washer_display_state).publish_state(desc);
-          // dim when idle and nothing recently pressed
-          bool awake = st != 0 || (int32_t)(id(wake_until) - millis()) > 0;
-          id(axp).set_brightness(awake ? 1.0f : 0.0f);
+          bool woke = (int32_t)(id(wake_until) - millis()) > 0;
+          float brightness = 0.0f;
+          if (st == 1 || st == 2 || woke) brightness = 1.0f;
+          else if (st == 3) brightness = 0.4f;
+          id(axp).set_brightness(brightness);
 
 interval:
   - interval: 1s
@@ -384,6 +471,8 @@ color:
     hex: "0A4FD1"
   - id: c_orange
     hex: "E65100"
+  - id: c_green
+    hex: "1B5E20"
 
 # Original M5Stick-C: ST7735S 80x160, landscape. AXP192 LDO2/LDO3 power LCD.
 display:
@@ -415,6 +504,11 @@ display:
         if (!id(ui_elapsed).empty())
           it.printf(80, 45, id(font_mid), id(c_white), TextAlign::CENTER, "%s ago", id(ui_elapsed).c_str());
         it.print(80, 69, id(font_small), id(c_white), TextAlign::CENTER, "A = moved to dryer");
+      } else if (id(ui_state) == 3) {
+        it.fill(id(c_green));
+        it.print(80, 24, id(font_big), id(c_white), TextAlign::CENTER, "DONE");
+        if (!id(ui_elapsed).empty())
+          it.printf(80, 55, id(font_mid), id(c_white), TextAlign::CENTER, "%s ago", id(ui_elapsed).c_str());
       } else {
         it.fill(id(c_black));
         it.print(80, 30, id(font_mid), id(c_grey), TextAlign::CENTER, "IDLE");

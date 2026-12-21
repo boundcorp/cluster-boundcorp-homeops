@@ -1,0 +1,19 @@
+ESPHome Compile Verification Summary (compile-only, ephemeral pod build dir)
+===========================================================================
+Config: kubernetes/apps/home/esphome/config/washermonitor.yaml
+ESPHome version: 2026.10.0 (ESP-IDF 5.5.6)
+Pod: esphome-7874d6889b-qtkl8 (namespace home, ephemeral /tmp/esphome-verify-* removed after build)
+Build info: config_hash=0x532c828f build_time_str=2026-12-20 18:28:59 -0800
+Status: INFO Successfully compiled program. (no OTA / no live config edits)
+Memory:
+  RAM:   27.5% (49628 / 180736 bytes)
+  Flash: 52.4% (961939 / 1835008 bytes)
+Firmware artifacts:
+  washermonitor.bin / firmware.ota.bin:
+    size_bytes: 962048
+    sha256: 92bbf0249d66fd08b0591a123b0b247a92a0c045a15d2082b87632f9937b3010
+  firmware.factory.bin:
+    size_bytes: 1027584
+    sha256: 84b9c120d6bea0ffb984b897721d897f1e08e15d227a604107eb484ead9cce04
+Credential handling: /config/secrets.yaml symlinked only inside ephemeral dir; compile.log scrubbed against secret values.
+Full scrubbed log: docs/washer/verification/compile.log
