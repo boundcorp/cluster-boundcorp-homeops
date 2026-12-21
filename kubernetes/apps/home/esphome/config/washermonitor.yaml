@@ -4,7 +4,7 @@
 #   - 1-minute mean of the vibration magnitude (sliding window of 60 x 1 s samples)
 #   - start: dip-tolerant 5-minute accumulator (enter >= 0.18 g, continue >= 0.16 g,
 #     mild dip [0.14, 0.16) decays -0.5x, idle < 0.14 g decays -2x; target 300 s)
-#   - continue >= 0.18 g, off < 0.16 g (hysteresis in between), then 10 min off delay
+#   - continue > 0.25 g, off < 0.20 g (hysteresis in between), then 10 min off delay
 #   - rejects quick handling bumps, short tilts, and observed baseline drift (~0.10 g)
 #   - off delay 10 min (pauses inside a real load are 6-8 min)
 # Persistent "needs dryer" state is owned by Home Assistant (input_boolean.needs_dryer,
@@ -14,7 +14,7 @@
 # Previous YAML (flashed Jan 2025): washermonitor.yaml.bak-20261125 next to this file.
 
 # NOTE: no dollar-brace substitutions on purpose: Flux post-build envsubst runs over this ConfigMap.
-# Thresholds: start >= 0.18 g / hold >= 0.16 g (300 s); continue >= 0.18 g / off < 0.16 g;
+# Thresholds: start >= 0.18 g / hold >= 0.16 g (300 s); continue > 0.25 g / off < 0.20 g;
 # off delay 600000 ms (10 min); test on/off delays 30000 ms / 20000 ms.
 
 esphome:
@@ -235,8 +235,8 @@ binary_sensor:
       float m = id(washing_machine_vibration_1m).state;
       if (std::isnan(m)) return {};
       if (!id(washing_machine_running).state) return id(start_score) >= 300.0f;
-      if (m >= 0.18f) return true;
-      if (m < 0.16f) return false;
+      if (m > 0.25f) return true;
+      if (m < 0.20f) return false;
       return {};  // between the thresholds: hold current state
     filters:
       - delayed_on: !lambda |-
@@ -326,6 +326,10 @@ switch:
     turn_on_action:
       - lambda: |-
           id(test_used) = true;
+          id(start_score) = 0.0f;
+    turn_off_action:
+      - lambda: |-
+          if (!id(washing_machine_running).state) id(test_used) = false;
 
 number:
   - platform: template
@@ -385,9 +389,16 @@ script:
           bool has_fin = false;
           std::string ts = id(ha_finished_ts).state;
           if (!ts.empty() && ts != "unknown" && ts != "unavailable") {
+            const char *cstr = ts.c_str();
             char *end = nullptr;
-            double parsed = strtod(ts.c_str(), &end);
-            if (end != ts.c_str() && std::isfinite(parsed) && parsed > 1e9) {
+            double parsed = strtod(cstr, &end);
+            bool full_parse = end != nullptr && end != cstr &&
+                ts.find('x') == std::string::npos && ts.find('X') == std::string::npos;
+            if (full_parse) {
+              while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+              full_parse = (*end == '\0');
+            }
+            if (full_parse && std::isfinite(parsed) && parsed > 1e9) {
               fin = parsed;
               has_fin = true;
             }
@@ -399,22 +410,25 @@ script:
             st = 1;
             // time may not have been synced when the cycle started (or the ESP rebooted mid-cycle)
             if (now.is_valid() && id(washing_since) <= 0) id(washing_since) = now.timestamp;
-            if (now.is_valid() && id(washing_since) > 0) el = fmt((long) (now.timestamp - id(washing_since)));
+            if (now.is_valid() && id(washing_since) > 0) {
+              double wash_el = (double) now.timestamp - (double) id(washing_since);
+              if (wash_el >= -60.0 && wash_el < 2147483647.0) el = fmt((long) wash_el);
+            }
           } else if (id(ha_needs_dryer).has_state() && id(ha_needs_dryer).state) {
             st = 2;
             if (now.is_valid() && has_fin) {
-              long age = (long) (now.timestamp - fin);
-              if (age >= -60) el = fmt(age);
+              double age_d = (double) now.timestamp - fin;
+              if (age_d >= -60.0 && age_d < 2147483647.0) el = fmt((long) age_d);
             }
           } else if (id(ha_needs_dryer).has_state() && !id(ha_needs_dryer).state && now.is_valid() && has_fin) {
-            if (id(washing_since) <= 0 || fin >= id(washing_since)) {
-              float hours = id(washer_post_finish_hours).has_state() && !std::isnan(id(washer_post_finish_hours).state)
+            if (id(washing_since) <= 0 || fin >= (double) id(washing_since)) {
+              float hours = id(washer_post_finish_hours).has_state() && std::isfinite(id(washer_post_finish_hours).state)
                   ? id(washer_post_finish_hours).state : 12.0f;
               long limit_s = hours > 0.0f ? (long) lroundf(hours * 3600.0f) : 0;
-              long age = (long) (now.timestamp - fin);
-              if (limit_s > 0 && age >= -60 && age < limit_s) {
+              double age_d = (double) now.timestamp - fin;
+              if (limit_s > 0 && age_d >= -60.0 && age_d < (double) limit_s) {
                 st = 3;
-                el = fmt(age);
+                el = fmt((long) age_d);
               }
             }
           }

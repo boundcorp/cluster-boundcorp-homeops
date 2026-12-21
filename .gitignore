@@ -19,6 +19,8 @@ id_ssh-*
 **/__pycache__/
 *.deb
 tmp-esphome-*.yaml
+.venv/
+.washer-private/
 # Ansible
 xanmanning.k3s*
 restore

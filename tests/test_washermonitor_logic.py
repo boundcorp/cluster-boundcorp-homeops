@@ -1,9 +1,13 @@
-"""Unit and replay tests for washermonitor.yaml cycle detection and LCD state machine.
+"""Unit and synthetic replay tests for washermonitor.yaml cycle detection and LCD state machine.
+
+Note: All waveforms in WasherStartSyntheticTests are constructed/synthetic curves.
+Real Home Assistant recorder replay lives in docs/washer/replay_recorder.py.
 
 Run with PyYAML and Jinja2 installed: python -m unittest discover -s tests -v
 """
 import math
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -31,71 +35,137 @@ def _ignore_tag(loader, tag_suffix, node):
 _EspYamlLoader.add_multi_constructor('!', _ignore_tag)
 
 
-def simulate_pr9(points_5s):
-    """PR #9 detector: m > 0.25 continuously for 600 s; continue >= 0.20, off < 0.20 for 600 s."""
+def _simulate_esphome_detector(
+    points_5s,
+    *,
+    pr9=False,
+    test_schedule=None,
+    off_delay_s=600.0,
+):
+    """Mirror ESPHome TemplateBinarySensor + DelayedOn -> DelayedOff filter pipeline.
+
+    Supports NaN samples (None or float('nan')) and optional test_schedule (dict t -> bool)
+    to exercise washer_test_mode turn-on/turn-off and test_used reset behavior.
+    """
     running = False
-    start_s = 0.0
-    off_s = 0.0
+    start_score = 0.0
+    test_mode = False
+    test_used = False
+    f1_dedup = None
+    f2_dedup = None
+    on_due = None
+    off_due = None
     events = []
-    for t, m in points_5s:
-        if not running:
-            start_s = start_s + 5.0 if m > 0.25 else 0.0
-            if start_s >= 600.0:
+
+    def f2_in(ts, val):
+        nonlocal f2_dedup, off_due, running, start_score, test_used
+        if f2_dedup is val:
+            return
+        f2_dedup = val
+        if not val:
+            delay = 20.0 if test_used else off_delay_s
+            off_due = ts + delay
+        else:
+            off_due = None
+            if not running:
                 running = True
-                start_s = 0.0
-                off_s = 0.0
-                events.append(('ON', t))
+                start_score = 0.0
+                events.append(('ON', ts))
+
+    def f1_in(ts, val):
+        nonlocal f1_dedup, on_due
+        if f1_dedup is val:
+            return
+        f1_dedup = val
+        if pr9 or test_mode:
+            delay = 30.0 if test_mode else 600.0
+            if val:
+                on_due = ts + delay
+            else:
+                on_due = None
+                f2_in(ts, False)
+        else:
+            if val:
+                on_due = None
+                f2_in(ts, True)
+            else:
+                on_due = None
+                f2_in(ts, False)
+
+    def advance_timers(until_ts):
+        nonlocal on_due, off_due, running, start_score, test_used
+        while True:
+            next_on = on_due if on_due is not None and on_due <= until_ts else None
+            next_off = off_due if off_due is not None and off_due <= until_ts else None
+            if next_on is None and next_off is None:
+                break
+            if next_off is not None and (next_on is None or next_off <= next_on):
+                t = next_off
+                off_due = None
+                if running:
+                    running = False
+                    start_score = 0.0
+                    test_used = False
+                    events.append(('OFF', t))
+            else:
+                t = next_on
+                on_due = None
+                f2_in(t, True)
+
+    for t, m in points_5s:
+        advance_timers(t)
+        if test_schedule and t in test_schedule:
+            new_tm = test_schedule[t]
+            if new_tm and not test_mode:
+                test_used = True
+                start_score = 0.0
+            elif (not new_tm) and test_mode:
+                if not running:
+                    test_used = False
+            test_mode = new_tm
+
+        is_nan = m is None or (isinstance(m, float) and math.isnan(m))
+        if test_mode or running or is_nan:
+            start_score = 0.0
+        else:
+            if not pr9:
+                if m >= 0.18 or (start_score > 0.0 and m >= 0.16):
+                    start_score = min(300.0, start_score + 5.0)
+                elif start_score > 0.0 and m >= 0.14:
+                    start_score = max(0.0, start_score - 2.5)
+                else:
+                    start_score = max(0.0, start_score - 10.0)
+
+        if test_mode:
+            out = True
+        elif is_nan:
+            out = None
+        elif not running:
+            out = (m > 0.25) if pr9 else (start_score >= 300.0)
         else:
             if m > 0.25:
-                off_s = 0.0
+                out = True
             elif m < 0.20:
-                off_s += 5.0
-                if off_s >= 600.0:
-                    running = False
-                    off_s = 0.0
-                    events.append(('OFF', t))
+                out = False
+            else:
+                out = None
+
+        if out is not None:
+            f1_in(t, out)
+
+    return events, {'start_score': start_score, 'test_used': test_used, 'running': running}
+
+
+def simulate_pr9(points_5s):
+    """PR #9 detector: m > 0.25 start (DelayedOn 600s before DelayedOff 600s), continue > 0.25, off < 0.20."""
+    events, _ = _simulate_esphome_detector(points_5s, pr9=True)
     return events
 
 
 def simulate_tuned(points_5s, test_mode=False):
-    """Mirror washermonitor.yaml binary_sensor.washing_machine_running at 5s steps."""
-    running = False
-    start_score = 0.0
-    off_s = 0.0
-    test_delay_s = 0.0
-    events = []
-    for t, m in points_5s:
-        if test_mode:
-            start_score = 0.0
-            if not running:
-                test_delay_s += 5.0
-                if test_delay_s >= 30.0:
-                    running = True
-                    events.append(('ON', t))
-            continue
-
-        if not running:
-            if m >= 0.18 or (start_score > 0.0 and m >= 0.16):
-                start_score = min(300.0, start_score + 5.0)
-            elif start_score > 0.0 and m >= 0.14:
-                start_score = max(0.0, start_score - 2.5)
-            else:
-                start_score = max(0.0, start_score - 10.0)
-            if start_score >= 300.0:
-                running = True
-                start_score = 0.0
-                off_s = 0.0
-                events.append(('ON', t))
-        else:
-            start_score = 0.0
-            if m >= 0.18:
-                off_s = 0.0
-            elif m < 0.16:
-                off_s += 5.0
-                if off_s >= 600.0:
-                    running = False
-                    off_s = 0.0
-                    events.append(('OFF', t))
+    """Mirror washermonitor.yaml: dip-tolerant 300s start + restored continue > 0.25 / off < 0.20."""
+    sched = {points_5s[0][0]: True} if (test_mode and points_5s) else None
+    events, _ = _simulate_esphome_detector(points_5s, pr9=False, test_schedule=sched)
     return events
 
 
@@ -120,6 +190,24 @@ def simulate_esp_pipeline(raw_xyz, baseline_noise=0.0):
     return out
 
 
+def parse_finished_timestamp(ts_str):
+    """Mirror washermonitor.yaml full-string finite float parse (> 1e9)."""
+    if not ts_str or ts_str in ("unknown", "unavailable"):
+        return None
+    if 'x' in ts_str or 'X' in ts_str:
+        return None
+    stripped = ts_str.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = float(stripped)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 1e9:
+        return None
+    return parsed
+
+
 def fmt_elapsed(seconds):
     s = max(0, int(seconds))
     if s >= 3600:
@@ -141,16 +229,8 @@ def evaluate_ui(
     millis_ms=100_000,
 ):
     """Mirror washermonitor.yaml update_ui priority, DONE window, and brightness rules."""
-    fin = 0.0
-    has_fin = False
-    if finished_ts_str and finished_ts_str not in ("unknown", "unavailable"):
-        try:
-            parsed = float(finished_ts_str)
-            if math.isfinite(parsed) and parsed > 1e9:
-                fin = parsed
-                has_fin = True
-        except ValueError:
-            pass
+    fin = parse_finished_timestamp(finished_ts_str)
+    has_fin = fin is not None
 
     st = 0
     el = ""
@@ -159,21 +239,23 @@ def evaluate_ui(
         if now_valid and washing_since <= 0:
             washing_since = now_ts
         if now_valid and washing_since > 0:
-            el = fmt_elapsed(int(now_ts - washing_since))
+            wash_el = float(now_ts) - float(washing_since)
+            if -60.0 <= wash_el < 2147483647.0:
+                el = fmt_elapsed(int(wash_el))
     elif needs_dryer_known and needs_dryer:
         st = 2
         if now_valid and has_fin:
-            age = int(now_ts - fin)
-            if age >= -60:
-                el = fmt_elapsed(age)
+            age_d = float(now_ts) - fin
+            if -60.0 <= age_d < 2147483647.0:
+                el = fmt_elapsed(int(age_d))
     elif needs_dryer_known and (not needs_dryer) and now_valid and has_fin:
-        if washing_since <= 0 or fin >= washing_since:
-            hours = 12.0 if (post_finish_hours is None or math.isnan(post_finish_hours)) else post_finish_hours
+        if washing_since <= 0 or fin >= float(washing_since):
+            hours = 12.0 if (post_finish_hours is None or not math.isfinite(post_finish_hours)) else post_finish_hours
             limit_s = round(hours * 3600.0) if hours > 0.0 else 0
-            age = int(now_ts - fin)
-            if limit_s > 0 and -60 <= age < limit_s:
+            age_d = float(now_ts) - fin
+            if limit_s > 0 and -60.0 <= age_d < float(limit_s):
                 st = 3
-                el = fmt_elapsed(age)
+                el = fmt_elapsed(int(age_d))
 
     names = ("IDLE", "WASHING", "NEEDS DRYER", "DONE")
     desc = names[st] + (f" {el}" if el else "")
@@ -209,9 +291,25 @@ class WasherMonitorConfigTests(unittest.TestCase):
         running = bs_by_id['washing_machine_running']
         self.assertEqual(running['name'], 'Washing Machine Running')
         self.assertNotIn('update_interval', running)
+        # Restored original continue (>0.25) / off (<0.20) hysteresis thresholds
+        self.assertIn('if (m > 0.25f) return true;', running['lambda'])
+        self.assertIn('if (m < 0.20f) return false;', running['lambda'])
         btn_a = bs_by_id['button_a']
         self.assertEqual(btn_a['pin']['number'], 'GPIO37')
         self.assertIn({'script.execute': 'clear_needs_dryer'}, btn_a['on_press'])
+
+        # Test mode resets test_used if turned off before latching
+        sw_by_id = {s['id']: s for s in self.cfg['switch']}
+        test_sw = sw_by_id['washer_test_mode']
+        self.assertIn('turn_off_action', test_sw)
+        self.assertIn('test_used', test_sw['turn_off_action'][0]['lambda'])
+
+        # Full timestamp parse & finite hours checks present in update_ui C++ lambda
+        scripts_by_id = {s['id']: s for s in self.cfg['script']}
+        ui_lambda = scripts_by_id['update_ui']['then'][0]['lambda']
+        self.assertIn("*end == '\\0'", ui_lambda)
+        self.assertIn('std::isspace', ui_lambda)
+        self.assertIn('std::isfinite(id(washer_post_finish_hours).state)', ui_lambda)
 
         # Configurable post-finish LCD hours number entity (persisted, default 12h)
         nums = {n['id']: n for n in self.cfg['number']}
@@ -228,42 +326,45 @@ class WasherMonitorConfigTests(unittest.TestCase):
         self.assertNotIn('${', self.raw_text)
 
 
-class WasherStartReplayTests(unittest.TestCase):
-    def test_observed_dec20_load_curve_old_vs_new(self):
-        # Anonymized/representative 5s curve matching observed Dec 20 load:
+class WasherStartSyntheticTests(unittest.TestCase):
+    """Synthetic waveform tests for start_score, continue/off hysteresis, and edge guards."""
+
+    def test_synthetic_dec20_shaped_load_curve_old_vs_new(self):
+        # SYNTHETIC 5s curve shaped like observed Dec 20 load (real recorder replay is in replay_recorder.py):
         # 5m idle baseline (0.10g), 6m40s fill/soak (0.27g spike -> 0.164..0.20g),
-        # 18m heavy agitation (0.30..1.40g), 4m rinse fill (0.18..0.21g), 5m spin (0.60g), then idle.
+        # 18m heavy agitation (1.10g), 5m pause (0.185g), 10m agitation/spin (0.90g), then idle.
         pts = []
         t = 0
         for _ in range(60):  # 5m idle
             pts.append((t, 0.10)); t += 5
         for m in [0.22, 0.25, 0.27, 0.26, 0.19, 0.18, 0.185, 0.192, 0.188, 0.178, 0.195, 0.185]:
             pts.append((t, m)); t += 5
-        for i in range(68):  # remaining ~5m40s fill/soak oscillating 0.164..0.196
+        for i in range(68):  # remaining ~5m40s fill/soak oscillating 0.164..0.182
             m = 0.164 if i % 15 in (7, 8) else 0.182
             pts.append((t, m)); t += 5
         for _ in range(216):  # 18m agitation
             pts.append((t, 1.10)); t += 5
-        for _ in range(48):  # 4m rinse fill
-            pts.append((t, 0.19)); t += 5
-        for _ in range(60):  # 5m spin
-            pts.append((t, 0.65)); t += 5
+        for _ in range(60):  # 5m rinse/fill pause (< 0.20)
+            pts.append((t, 0.185)); t += 5
+        for _ in range(120):  # 10m second agitation + spin
+            pts.append((t, 0.90)); t += 5
         for _ in range(180):  # 15m idle
             pts.append((t, 0.10)); t += 5
 
         old_ev = simulate_pr9(pts)
         new_ev = simulate_tuned(pts)
-        self.assertEqual([e[0] for e in old_ev], ['ON', 'OFF'])
+        # PR9 splits into two segments across the 5m pause because DelayedOn(600s) blocks DelayedOff reset!
+        self.assertEqual([e[0] for e in old_ev], ['ON', 'OFF', 'ON', 'OFF'])
+        # Tuned start + restored continue/off catches fill/soak and cancels DelayedOff when agitation resumes
         self.assertEqual([e[0] for e in new_ev], ['ON', 'OFF'])
-        # Fill began at t=300s, agitation at t=700s. PR9 latches ~1000s after fill start; new latches ~300s after fill start.
         self.assertGreater(old_ev[0][1] - 300, 900)
         self.assertLessEqual(new_ev[0][1] - 300, 310)
-        # Finish off-delay preserves identical end-of-cycle timestamp (within 5s)
-        self.assertAlmostEqual(old_ev[1][1], new_ev[1][1], delta=5)
+        # Finish off-delay preserves identical final end-of-cycle timestamp (within 5s)
+        self.assertAlmostEqual(old_ev[-1][1], new_ev[1][1], delta=5)
 
-    def test_lighter_fill_soak_and_short_agitation_caught_by_new_missed_by_old(self):
-        # 6m fill/soak (0.185g) + 9m agitation (0.70g) + 15m idle: PR9 misses completely (agitation < 10m),
-        # while new logic latches in 5m and stays ON >= 1200s (10m active + 10m off delay).
+    def test_synthetic_lighter_fill_soak_and_short_agitation_caught_by_new_missed_by_old(self):
+        # SYNTHETIC: 6m fill/soak (0.185g) + 9m agitation (0.70g) + 15m idle.
+        # PR9 misses completely (agitation < 10m); new logic latches in 5m and stays ON >= 1200s.
         pts = [(t, 0.10) for t in range(0, 120, 5)]
         pts += [(t, 0.185) for t in range(120, 480, 5)]
         pts += [(t, 0.70) for t in range(480, 1020, 5)]
@@ -274,18 +375,20 @@ class WasherStartReplayTests(unittest.TestCase):
         self.assertEqual([e[0] for e in new_ev], ['ON', 'OFF'])
         self.assertGreaterEqual(new_ev[1][1] - new_ev[0][1], 1200)
 
-    def test_brief_dip_tolerance_does_not_reset_start_progress(self):
-        # 0.185g load with 20s dips to 0.145g every 2 min
+    def test_synthetic_brief_dip_tolerance_does_not_reset_start_progress(self):
+        # SYNTHETIC: 6m fill/soak (0.185g) with 20s dips to 0.145g every 2 min, then 12m agitation (0.65g)
         pts = [(t, 0.10) for t in range(0, 60, 5)]
-        for t in range(60, 1020, 5):
+        for t in range(60, 480, 5):
             m = 0.145 if (t - 60) % 120 >= 100 else 0.185
             pts.append((t, m))
-        pts += [(t, 0.10) for t in range(1020, 1800, 5)]
+        pts += [(t, 0.65) for t in range(480, 1200, 5)]
+        pts += [(t, 0.10) for t in range(1200, 2000, 5)]
         ev = simulate_tuned(pts)
         self.assertEqual([e[0] for e in ev], ['ON', 'OFF'])
+        self.assertLess(ev[0][1], 480)
 
-    def test_quick_handling_bumps_tilt_and_baseline_drift_rejected(self):
-        # 1. Quick 2-sample 1.3g bump and 5s 2.0g bump on 0.11g baseline
+    def test_synthetic_quick_handling_bumps_tilt_and_baseline_drift_rejected(self):
+        # SYNTHETIC: 1. Quick 2-sample 1.3g bump and 5s 2.0g bump on 0.11g baseline
         bump_pts = simulate_esp_pipeline(
             [(0, 0, 1.0)] * 120 + [(0, 0, 3.0)] * 5 + [(0, 0, 1.0)] * 400,
             baseline_noise=0.11,
@@ -309,6 +412,24 @@ class WasherStartReplayTests(unittest.TestCase):
         # 4. Drifted idle baseline (0.145g) + repeated 30s bumps to 0.19g every 5 min
         drift_pts = [(t, 0.19 if (t % 300) < 30 else 0.145) for t in range(0, 7200, 5)]
         self.assertEqual(simulate_tuned(drift_pts), [])
+
+    def test_synthetic_nan_resets_start_score_and_short_test_mode_clears_test_used(self):
+        # NaN sample mid-accumulation resets start_score so start does not prematurely latch
+        pts_nan = [(t, 0.19) for t in range(0, 290, 5)] + [(290, float('nan'))] + [(t, 0.19) for t in range(295, 500, 5)]
+        ev, _ = _simulate_esphome_detector(pts_nan)
+        self.assertEqual(ev, [])
+
+        pts_nan2 = [(t, 0.19) for t in range(0, 290, 5)] + [(290, float('nan'))] + [(t, 0.19) for t in range(295, 700, 5)]
+        ev2, _ = _simulate_esphome_detector(pts_nan2)
+        self.assertEqual(ev2[0][0], 'ON')
+        self.assertGreaterEqual(ev2[0][1], 590)
+
+        # Short test_mode (<30s) turned off before latching clears test_used and start_score
+        pts_tm = [(t, 0.10) for t in range(0, 120, 5)]
+        ev_tm, st_tm = _simulate_esphome_detector(pts_tm, test_schedule={10: True, 25: False})
+        self.assertEqual(ev_tm, [])
+        self.assertFalse(st_tm['test_used'])
+        self.assertEqual(st_tm['start_score'], 0.0)
 
 
 class WasherLcdStateTests(unittest.TestCase):
@@ -413,16 +534,51 @@ class WasherLcdStateTests(unittest.TestCase):
         self.assertEqual(res_24['desc'], 'DONE 15h 00m')
         self.assertEqual(res_24['brightness'], 0.4)
 
-        # NaN number state falls back to 12h default
-        res_nan = evaluate_ui(
-            needs_dryer=False,
-            now_ts=self.FIN + 3600,
-            finished_ts_str=str(self.FIN),
-            post_finish_hours=float('nan'),
-        )
-        self.assertEqual(res_nan['ui_state'], 3)
+        # NaN or Inf number state falls back to 12h default
+        for bad_h in (float('nan'), float('inf'), float('-inf')):
+            res_bad_h = evaluate_ui(
+                needs_dryer=False,
+                now_ts=self.FIN + 3600,
+                finished_ts_str=str(self.FIN),
+                post_finish_hours=bad_h,
+            )
+            self.assertEqual(res_bad_h['ui_state'], 3)
 
-    def test_invalid_time_boot_stale_and_subsequent_wash_edges(self):
+    def test_timestamp_full_parse_and_invalid_time_edges(self):
+        # Valid timestamp with surrounding whitespace or decimal fraction parses cleanly
+        for good_ts, expected_desc in (
+            (str(self.FIN), 'DONE 2m'),
+            (f' {self.FIN}.0 ', 'DONE 2m'),
+            (f'{self.FIN}.75\n', 'DONE 1m'),
+        ):
+            with self.subTest(good_ts=good_ts):
+                res = evaluate_ui(needs_dryer=False, now_ts=self.FIN + 120, finished_ts_str=good_ts)
+                self.assertEqual(res['ui_state'], 3)
+                self.assertEqual(res['desc'], expected_desc)
+
+        # Trailing junk, hex floats, whitespace-only, non-finite, pre-2001, future >60s, and huge timestamps -> IDLE
+        for bad_ts in (
+            '',
+            '   ',
+            'unknown',
+            'unavailable',
+            'not-a-number',
+            f'{self.FIN}abc',
+            f'{self.FIN} 123',
+            f'{self.FIN}.5xyz',
+            '0x1.ac0000p30',
+            'nan',
+            'inf',
+            '1e400',
+            '12345',
+            str(self.FIN + 5000),
+            '99999999999',
+        ):
+            with self.subTest(bad_ts=bad_ts):
+                res = evaluate_ui(needs_dryer=False, now_ts=self.FIN + 60, finished_ts_str=bad_ts)
+                self.assertEqual(res['ui_state'], 0)
+                self.assertEqual(res['brightness'], 0.0)
+
         # Invalid ha_time -> IDLE (not DONE), NEEDS DRYER still 100% without elapsed
         self.assertEqual(
             evaluate_ui(needs_dryer=False, now_valid=False, finished_ts_str=str(self.FIN))['ui_state'],
@@ -440,13 +596,6 @@ class WasherLcdStateTests(unittest.TestCase):
             millis_ms=5_000,
         )
         self.assertEqual((boot['ui_state'], boot['brightness']), (0, 1.0))
-
-        # Invalid / unknown / unavailable / pre-2001 / future > 60s timestamps -> IDLE
-        for bad_ts in ('', 'unknown', 'unavailable', 'not-a-number', '12345', str(self.FIN + 5000)):
-            with self.subTest(bad_ts=bad_ts):
-                res = evaluate_ui(needs_dryer=False, now_ts=self.FIN + 60, finished_ts_str=bad_ts)
-                self.assertEqual(res['ui_state'], 0)
-                self.assertEqual(res['brightness'], 0.0)
 
         # Subsequent wash started after FIN suppresses stale DONE before HA updates finished_ts
         res_sub = evaluate_ui(
