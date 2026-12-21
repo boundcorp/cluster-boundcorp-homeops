@@ -15,16 +15,30 @@ One-time manual steps that are NOT in git (live only on the HA PVC `.storage`/co
   `washermonitor` (backup `.storage/core.config_entries.bak-20261125-washer`). UI path: Settings > Devices & services > ESPHome > Washermonitor > Configure.
 
 ## Detection (on the ESP)
-1-minute mean (60 x 1 s samples) of `Washing Machine Vibration`; start after 10 continuous
-minutes above 0.25 g, hold between 0.20 and 0.25, OFF below 0.20 g, then a 10 min off delay. The start
-delay rejects the prolonged signal decay observed after the stick was handled. The 10 min off delay
-covers the 6-8 min pauses seen inside a load; the longest in-load gap in the recorder data is 8 min.
-The HA automation requires at least 10 minutes after the start latch plus the 10-minute off delay,
-and leaves any existing `needs_dryer`
-finish timestamp unchanged until that pending load is cleared. The device is an original M5StickC
-with an 80x160 ST7735S display, powered by the AXP192 LCD rails.
+1-minute mean (60 x 1 s samples, emitted every 5 s) of `Washing Machine Vibration`:
+- **Start (dip-tolerant 5-min accumulator)**: advances `+5 s` per 5 s tick when `>= 0.18 g` (or `>= 0.16 g` once started), decays `-2.5 s` in `[0.14, 0.16)` so brief fill/soak dips do not reset progress, decays `-10 s` below `0.14 g`, and latches ON at `300 s` (5 min). This rejects quick handling bumps, short stick-tilt EMA decays (up to ~30 deg), and observed idle baseline drift, while catching fill/soak phases (`0.16–0.27 g`) and shorter cycles that PR #9 (`> 0.25 g` uninterrupted for 10 min) missed.
+- **Continue / Off**: holds running while `>= 0.18 g`, hysteresis band `[0.16, 0.18)`, and counts `10 min` (`600 s`) `delayed_off` when `< 0.16 g` (covering 6–8 min in-load pauses).
+- **Finish & Reminders**: HA automation `washer_finished` still requires `>= 1200 s` (20 min) total ON time (`>= 10 min` active + `10 min` off delay), stamps `washer_finished_at = now - 600`, and keeps `1h/2h` (Lee) + `4h/8h/12h` (Lee + Audrey) notifications unchanged.
+- **Display & Backlight**: `100%` on `WASHING` (blue) and `NEEDS DRYER` (orange). Once `input_boolean.needs_dryer` clears (Button A, HA UI, or notification action), the screen dims to `40%` showing green `DONE Xh Ym ago` until `number.washermonitor_washer_post_finish_lcd_hours` (default `12 h`, persisted in NVS flash) elapses past `washer_finished_at`, then turns off (`IDLE`, `0%`). Button B wakes for `15 s` at `100%`. Hardware remains original M5StickC (`ST7735S` 80x160 + `AXP192` LCD rails).
 
-## Replay of recorder history (scripts: `export_vib_1m.py`, `replay.py`)
+## Replay of recorder history
+### 2026-12-10 .. 2026-12-20 (10.58 days, HA recorder)
+Bounded export of `sensor.washing_machine_vibration` (15,231 x 1-min buckets from `2026-12-10 04:12 PT` to `2026-12-20 18:04 PT`) and `sensor.washermonitor_washing_machine_vibration_1m_mean` (182,749 x 5 s samples):
+- **Baseline drift**: idle 1-min median rose from `0.045–0.049 g` (Dec 10–16) to `0.062–0.068 g` (Dec 17 16:00 PT onward), `0.071 g` (Dec 18), `0.089 g` (Dec 19), and `0.097 g` (`p90 = 0.111 g`, non-bump 5 s max `0.131 g`) on Dec 20. Both 1 s min and max scaled ~2x proportionally (`[0.011, 0.096]` -> `[0.022, 0.201]`), indicating higher AC/ambient jitter rather than a DC offset.
+- **Non-load spikes**: `2026-12-20 06:46:55 PT` (two 1.3 g samples -> `1m_mean` peaked `0.151 g` for ~10 s) and `2026-12-19 12:41:15 PT` (`0.139 g`). Both old (PR #9) and new detectors produced **0 false starts** over the 10.58-day window.
+- **2026-12-20 real load**: started at `17:37:44 PT` (`3.82 g` lid/start spike, then `0.164–0.270 g` fill/soak for 6m40s, then `0.29–1.51 g` agitation from `17:44:32 PT`).
+  - **PR #9**: missed the 6m40s fill/soak (`<= 0.25 g`) and latched at `17:54:32 PT` (`01:54:32Z`, **16m48s** after load start).
+  - **Tuned start**: latched at `17:42:42 PT` (**4m58s** after load start, **11m50s earlier**, before heavy agitation began).
+- **Empirical coverage / uncertainty**: HA recorder retention was ~10.6 days (`2026-12-10` onward) and `binary_sensor.washing_machine_running` history only began `2026-12-19 12:40 PT`; no other wash cycles occurred during `Dec 10 – Dec 20 17:37 PT`, so undetected lighter loads prior to Dec 10 are outside the empirical window.
+
+### 2026-11-14 .. 2026-11-25 (scripts: `export_vib_1m.py`, `replay.py`)
 Raw 1 s vibration states 2026-11-14 .. 2026-11-25, 1-min means, same thresholds and 10 min delay:
 last 72 h (from Sun 11-22 18:04): old logic = 22 ON transitions; new logic = 13 runs, 9 of them
 >= 10 min (flag set), 4 short bursts (3-7 min, no flag). See the task report for the list.
+
+## Safe OTA & Rollback Procedure
+1. Merge PR to `main` and confirm Flux reconciles ConfigMap `esphome-washermonitor` (`flux reconcile ks ...` / check `esphome` pod `/config/washermonitor.yaml`).
+2. **Pre-OTA safety gate**: confirm in HA that `binary_sensor.washing_machine_running` is `off` and `input_boolean.needs_dryer` is `off` (or wait until active laundry finishes and clothes are moved so no `washer_finished` transition or `needs_dryer` notification is missed across reboot).
+3. Compile and upload OTA from the `esphome` pod (`esphome run /config/washermonitor.yaml --device washermonitor.local` or ESPHome UI).
+4. Post-OTA check: confirm `binary_sensor.washing_machine_running` publishes `off`, `number.washermonitor_washer_post_finish_lcd_hours` defaults to `12`, and `sensor.washermonitor_washer_display_state` tracks `IDLE`/`DONE`/`WASHING`/`NEEDS DRYER`.
+5. **Rollback**: `git revert <commit>` and push to `main`, wait for Flux ConfigMap reload (or restart `home/esphome` pod if needed for subPath mount update), then re-run OTA from `/config/washermonitor.yaml`.
