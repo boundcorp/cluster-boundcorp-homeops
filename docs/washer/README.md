@@ -16,9 +16,9 @@ One-time manual steps that are NOT in git (live only on the HA PVC `.storage`/co
 
 ## Detection (on the ESP)
 1-minute mean (60 x 1 s samples, emitted every 5 s via `send_every: 5`) of `Washing Machine Vibration`:
-- **Start (dip-tolerant 5-min accumulator)**: advances `+5 s` per 5 s tick when `>= 0.18 g` (or `>= 0.16 g` once started), decays `-2.5 s` in `[0.14, 0.16)` so brief fill/soak dips do not reset progress, decays `-10 s` below `0.14 g` (and resets to `0` on `NaN` or test mode), and latches ON at `300 s` (5 min) with `delayed_on: 0` in normal mode. This rejects quick handling bumps, short stick-tilt EMA decays (up to ~30 deg), and observed idle baseline drift, while catching fill/soak phases (`0.16–0.27 g`) and shorter cycles that PR #9 (`> 0.25 g` uninterrupted for 10 min) missed.
-- **Continue / Off (restored original thresholds)**: holds running while `> 0.25 g`, hysteresis band `[0.20, 0.25]`, and counts `10 min` (`600 s`) `delayed_off` when `< 0.20 g` (covering 6–8 min in-load pauses). Because `delayed_on` is `0` in normal mode, resuming `> 0.25 g` after a mid-cycle pause immediately passes `true` to `delayed_off` and cancels the off timer (fixing a PR #9 bug where `delayed_on: 600s` sat ahead of `delayed_off: 600s` and blocked `true` from cancelling `delayed_off`).
-- **Finish & Reminders**: HA automation `washer_finished` still requires `>= 1200 s` (20 min) total ON time (`>= 10 min` active + `10 min` off delay), stamps `washer_finished_at = now - 600`, and keeps `1h/2h` (Lee) + `4h/8h/12h` (Lee + Audrey) notifications unchanged.
+- **Start (dip-tolerant 2-min accumulator)**: advances `+5 s` per 5 s tick when `>= 0.18 g` (or `>= 0.16 g` once started), decays `-2.5 s` in `[0.14, 0.16)` so brief fill/soak dips do not reset progress, decays `-10 s` below `0.14 g` (and resets to `0` on `NaN` or test mode), and latches ON at `120 s` (2 min) with `delayed_on: 0` in normal mode. This rejects quick handling bumps (`<= 5 s` 2g bumps, `<= 15 s` gentle handling, `0.145 g` drifted idle + periodic `30 s` bumps), while catching `NORMAL` (`15 min` busy -> brief pause -> `10 min` busy) and `10–15 min` short phases cleanly.
+- **Continue / Off (restored original thresholds)**: holds running while `> 0.25 g`, hysteresis band `[0.20, 0.25]`, and counts `10 min` (`600 s`) `delayed_off` when `< 0.20 g` (bridging 5–8 min in-load pauses). Because `delayed_on` is `0` in normal mode, resuming `> 0.25 g` after a mid-cycle pause immediately passes `true` to `delayed_off` and cancels the off timer (fixing the PR #9 bug where `delayed_on: 600s` sat ahead of `delayed_off: 600s` and blocked `true` from cancelling `delayed_off`).
+- **Finish & Reminders**: HA automation `washer_finished` requires `>= 900 s` (15 min) total ON time (`>= 5 min` active after the 2-min latch + `10 min` off delay), rejecting brief bursts, `20 s` pickups, and `30 deg` tilts (`~635–690 s < 900 s`) while allowing `10–15 min` cycles/phases (`1080–1380 s`) and `NORMAL` (`~2280 s`) to pass. It stamps `washer_finished_at = now - 600` and keeps `1h/2h` (Lee) + `4h/8h/12h` (Lee + Audrey) notifications unchanged.
 - **Display & Backlight**: `100%` on `WASHING` (blue) and `NEEDS DRYER` (orange). Once `input_boolean.needs_dryer` clears (Button A, HA UI, or notification action), the screen dims to `40%` showing green `DONE Xh Ym ago` until `number.washermonitor_washer_post_finish_lcd_hours` (default `12 h`, persisted in NVS flash) elapses past `washer_finished_at` (full-string finite timestamp parse), then turns off (`IDLE`, `0%`). Button B wakes for `15 s` at `100%`. Hardware remains original M5StickC (`ST7735S` 80x160 + `AXP192` LCD rails).
 
 ## Verification & Reproducible Commands
@@ -37,9 +37,15 @@ One-time manual steps that are NOT in git (live only on the HA PVC `.storage`/co
   .venv/bin/python docs/washer/replay_recorder.py \
     --output docs/washer/verification/replay-summary.txt
   ```
+- **Sanitized read-only live HA state check** (`docs/washer/check_live_ha_states.py`):
+  ```bash
+  .venv/bin/python docs/washer/check_live_ha_states.py
+  # Or with HA Bearer token via env/stdin (never pass secrets in CLI args):
+  # HA_TOKEN=... .venv/bin/python docs/washer/check_live_ha_states.py
+  ```
 - **Committed non-secret verification artifacts**:
   - Real replay aggregate summary: [replay-summary.txt](verification/replay-summary.txt)
-  - Ephemeral pod compile summary & scrubbed build log (`esphome compile` `2026.10.0`, `firmware.ota.bin` `962048` bytes, `sha256=92bbf0249d66fd08b0591a123b0b247a92a0c045a15d2082b87632f9937b3010`): [compile-summary.txt](verification/compile-summary.txt), [compile.log](verification/compile.log)
+  - Ephemeral pod compile summary & scrubbed build log (`esphome compile` `2026.10.0`, `firmware.ota.bin` `962064` bytes, `sha256=f4f17a420ffffebbe375a8308f6e39b9d88219866aaf269c0789bd2aa5773c12`): [compile-summary.txt](verification/compile-summary.txt), [compile.log](verification/compile.log)
 
 ## Replay of recorder history
 ### 2026-12-10 .. 2026-12-20 (10.59 days, HA recorder)
