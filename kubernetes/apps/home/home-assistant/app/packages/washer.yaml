@@ -79,7 +79,7 @@ script:
 automation:
   - id: washer_finished
     alias: Washer finished -> needs dryer
-    description: A run ended (total ON >= 300 s, including ESPHome's 600 s delayed_off in normal mode; false-positive gating relies on ESPHome's start_score latch); stamp finish time and set flag.
+    description: A run ended (total ON >= 1200 s = at least 10 min active washing after latch + 10 min ESPHome delayed_off in normal mode); stamp finish time and set flag.
     mode: single
     triggers:
       - trigger: state
@@ -91,12 +91,13 @@ automation:
       - condition: state
         entity_id: input_boolean.needs_dryer
         state: "off"
-      # 300 s total ON duration includes ESPHome's 600 s delayed_off, so any normal-mode
-      # ESP latch (>= 600 s ON) satisfies this guard; < 300 s only blocks shorter
-      # transitions (e.g. test mode or early unavailable drops).
+      # 1200 s (20 min) total ON duration includes ESPHome's 600 s (10 min) delayed_off in
+      # normal mode, requiring at least 10 min of active washing after the start_score latch.
+      # Rejects brief false latches (e.g. 600-900 s from handling/transfer spikes) as well as
+      # short washer_test_mode toggles (< 1200 s) and early unavailable drops.
       - condition: template
         value_template: >-
-          {{ (now() - trigger.from_state.last_changed).total_seconds() >= 300 }}
+          {{ (now() - trigger.from_state.last_changed).total_seconds() >= 1200 }}
     actions:
       - action: input_number.set_value
         target:

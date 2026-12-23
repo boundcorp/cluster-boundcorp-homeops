@@ -2,10 +2,12 @@
 #
 # One load = one cycle. Detection runs on-device:
 #   - 1-minute mean of the vibration magnitude (sliding window of 60 x 1 s samples)
-#   - start: dip-tolerant 2-minute accumulator (enter >= 0.18 g, continue >= 0.16 g,
-#     mild dip [0.14, 0.16) decays -0.5x, idle < 0.14 g decays -2x; target 120 s)
+#   - start: dip-tolerant 2-minute accumulator (enter >= 0.22 g, continue >= 0.20 g,
+#     mild dip [0.18, 0.20) decays -0.5x, idle < 0.18 g decays -2x; target 120 s)
+#   - 5-minute (300000 ms) post-Button-A cooldown holds start_score at 0 after clearing
+#     NEEDS DRYER so unloading clothes / starting the dryer cannot trigger a false wash
 #   - continue > 0.25 g, off < 0.20 g (hysteresis in between), then 10 min off delay
-#   - rejects quick handling bumps, short tilts, and observed baseline drift (~0.10 g)
+#   - rejects quick handling bumps, short tilts, dryer bleed-through, and observed baseline drift
 #   - off delay 10 min (pauses inside a real load are 6-8 min)
 # Persistent "needs dryer" state is owned by Home Assistant (input_boolean.needs_dryer,
 # input_datetime.washer_finished_at; see home-assistant/config/packages/washer.yaml).
@@ -14,8 +16,8 @@
 # Previous YAML (flashed Jan 2025): washermonitor.yaml.bak-20261125 next to this file.
 
 # NOTE: no dollar-brace substitutions on purpose: Flux post-build envsubst runs over this ConfigMap.
-# Thresholds: start >= 0.18 g / hold >= 0.16 g (120 s); continue > 0.25 g / off < 0.20 g;
-# off delay 600000 ms (10 min); test on/off delays 30000 ms / 20000 ms.
+# Thresholds: start >= 0.22 g / hold >= 0.20 g / dip >= 0.18 g (120 s), 5 min post-Button-A cooldown;
+# continue > 0.25 g / off < 0.20 g; off delay 600000 ms (10 min); test on/off delays 30000 ms / 20000 ms.
 
 esphome:
   name: washermonitor
@@ -67,6 +69,12 @@ globals:
   - id: start_score
     type: float
     initial_value: "0.0"
+  - id: start_cooldown_active
+    type: bool
+    initial_value: "false"
+  - id: start_cooldown_until
+    type: uint32_t
+    initial_value: "0"
   - id: test_used
     type: bool
     initial_value: "false"
@@ -207,16 +215,20 @@ sensor:
     on_value:
       - lambda: |-
           // Advance dip-tolerant start accumulator once per 5s emitted 1-minute mean.
-          // Enter >= 0.18g, continue >= 0.16g (+5s), mild dip [0.14, 0.16) (-2.5s),
-          // idle < 0.14g (-10s); latches at 120s.
-          if (id(washer_test_mode).state || id(washing_machine_running).state || std::isnan(x)) {
+          // Enter >= 0.22g, continue >= 0.20g (+5s), mild dip [0.18, 0.20) (-2.5s),
+          // idle < 0.18g (-10s); latches at 120s.
+          // Hold start_score at 0 during the 5-minute (300000 ms) post-Button-A cooldown.
+          if (id(start_cooldown_active) && (int32_t)(id(start_cooldown_until) - millis()) <= 0) {
+            id(start_cooldown_active) = false;
+          }
+          if (id(washer_test_mode).state || id(washing_machine_running).state || id(start_cooldown_active) || std::isnan(x)) {
             id(start_score) = 0.0f;
             return;
           }
           float s = id(start_score);
-          if (x >= 0.18f || (s > 0.0f && x >= 0.16f)) {
+          if (x >= 0.22f || (s > 0.0f && x >= 0.20f)) {
             s = std::min(120.0f, s + 5.0f);
-          } else if (s > 0.0f && x >= 0.14f) {
+          } else if (s > 0.0f && x >= 0.18f) {
             s = std::max(0.0f, s - 2.5f);
           } else {
             s = std::max(0.0f, s - 10.0f);
@@ -234,7 +246,10 @@ binary_sensor:
       if (id(washer_test_mode).state) return true;
       float m = id(washing_machine_vibration_1m).state;
       if (std::isnan(m)) return {};
-      if (!id(washing_machine_running).state) return id(start_score) >= 120.0f;
+      if (!id(washing_machine_running).state) {
+        if (id(start_cooldown_active) && (int32_t)(id(start_cooldown_until) - millis()) > 0) return false;
+        return id(start_score) >= 120.0f;
+      }
       if (m > 0.25f) return true;
       if (m < 0.20f) return false;
       return {};  // between the thresholds: hold current state
@@ -367,7 +382,13 @@ button:
 script:
   - id: clear_needs_dryer
     then:
-      - logger.log: "Button A: clearing input_boolean.needs_dryer"
+      - lambda: |-
+          // Start a 5-minute cooldown after clearing NEEDS DRYER so unloading clothes
+          // and starting the adjacent dryer cannot re-latch a false wash.
+          id(start_score) = 0.0f;
+          id(start_cooldown_until) = millis() + 300000U;
+          id(start_cooldown_active) = true;
+      - logger.log: "Button A: clearing input_boolean.needs_dryer (5m start cooldown active)"
       - homeassistant.action:
           action: input_boolean.turn_off
           data:

@@ -59,14 +59,25 @@ class WasherRecipients(unittest.TestCase):
         conditions = self.automations['washer_finished']['conditions']
         self.assertIn({'condition': 'state', 'entity_id': 'input_boolean.needs_dryer', 'state': 'off'}, conditions)
 
-    def test_minimum_run_guard_300s_and_off_delay_interaction(self):
+    def test_minimum_run_guard_1200s_and_off_delay_interaction(self):
         condition = self.automations['washer_finished']['conditions'][1]['value_template']
-        self.assertIn('>= 300', condition)
+        self.assertIn('>= 1200', condition)
         now = datetime(2026, 1, 1, 12, 0, 0)
-        # Total ON includes ESPHome's 600 s delayed_off in normal mode, so any normal ESP latch
-        # (>= 600 s ON) satisfies >= 300 s; < 300 s only blocks shorter transitions (e.g. test mode
-        # or early unavailable drops). False-positive rejection relies on ESPHome's start_score.
-        for seconds, expected in [(0, False), (299, False), (300, True), (600, True), (690, True), (900, True), (1800, True)]:
+        # 1200 s total ON includes ESPHome's 600 s delayed_off in normal mode, requiring >= 600 s
+        # of active washing after the start_score latch; rejects brief false latches (e.g. 820 s
+        # from handling/transfer spikes), short washer_test_mode toggles, and unavailable drops.
+        for seconds, expected in [
+            (0, False),
+            (40, False),
+            (299, False),
+            (300, False),
+            (600, False),
+            (820, False),
+            (1199, False),
+            (1200, True),
+            (1800, True),
+            (2925, True),
+        ]:
             trigger = SimpleNamespace(from_state=SimpleNamespace(last_changed=now - timedelta(seconds=seconds)))
             with self.subTest(seconds=seconds):
                 self.assertEqual(self.render(condition, {'now': lambda: now, 'trigger': trigger}), expected)
