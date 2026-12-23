@@ -90,6 +90,9 @@ def load_yaml_params(cfg_path: pathlib.Path) -> dict:
     off_m = _require_match(r"if\s*\(m\s*<\s*([0-9.]+)f\)\s*return\s+false;", run_lambda, "off threshold")
     on_del_m = _require_match(r"id\(washer_test_mode\)\.state\s*\?\s*([0-9]+)\s*:\s*([0-9]+)", delayed_on_lambda, "delayed_on")
     off_del_m = _require_match(r"id\(test_used\)\s*\?\s*([0-9]+)\s*:\s*([0-9]+)", delayed_off_lambda, "delayed_off")
+    scripts_by_id = {s["id"]: s for s in cfg["script"]}
+    clear_lambda = scripts_by_id["clear_needs_dryer"]["then"][0]["lambda"]
+    cooldown_m = _require_match(r"id\(start_cooldown_until\)\s*=\s*millis\(\)\s*\+\s*([0-9]+)U?;", clear_lambda, "post-Button-A cooldown")
 
     start_target = float(up_m.group(1))
     latch_target = float(latch_m.group(1))
@@ -108,6 +111,7 @@ def load_yaml_params(cfg_path: pathlib.Path) -> dict:
         "start_step_up": float(up_m.group(2)),
         "start_step_dip": float(dip_m.group(2)),
         "start_step_down": float(down_m.group(1)),
+        "cooldown_s": float(cooldown_m.group(1)) / 1000.0,
         "continue_strict": cont_m.group(1) == ">",
         "continue_thresh": float(cont_m.group(2)),
         "off_thresh": float(off_m.group(1)),
@@ -227,9 +231,9 @@ def simulate_detector(
     samples,
     *,
     mode: str,
-    start_enter: float = 0.18,
-    start_hold: float = 0.16,
-    start_dip: float = 0.14,
+    start_enter: float = 0.22,
+    start_hold: float = 0.20,
+    start_dip: float = 0.18,
     start_target: float = 120.0,
     start_step_up: float = 5.0,
     start_step_dip: float = 2.5,
@@ -240,6 +244,8 @@ def simulate_detector(
     on_delay_s: float = 0.0,
     off_delay_s: float = 600.0,
     send_every_s: float = 5.0,
+    cooldown_s: float = 300.0,
+    button_a_timestamps: tuple = (),
 ):
     """Simulate ESPHome TemplateBinarySensor + DelayedOn -> DelayedOff with wall-clock gaps/unavailable."""
     running = False
@@ -250,6 +256,9 @@ def simulate_detector(
     off_due = None
     events = []
     prev_ts = None
+    cooldown_until = None
+    btn_idx = 0
+    sorted_btns = sorted(button_a_timestamps)
 
     def f2_in(ts: float, val: bool):
         nonlocal f2_dedup, off_due, running, start_score
@@ -302,6 +311,10 @@ def simulate_detector(
 
     for ts, val in samples:
         advance_timers(ts)
+        while btn_idx < len(sorted_btns) and sorted_btns[btn_idx] <= ts:
+            start_score = 0.0
+            cooldown_until = sorted_btns[btn_idx] + cooldown_s
+            btn_idx += 1
         if val is None:
             start_score = 0.0
             f1_dedup = None
@@ -335,13 +348,19 @@ def simulate_detector(
                     out = None
         else:
             if not running:
-                if val >= start_enter or (start_score > 0.0 and val >= start_hold):
-                    start_score = min(start_target, start_score + start_step_up)
-                elif start_score > 0.0 and val >= start_dip:
-                    start_score = max(0.0, start_score - start_step_dip)
+                if cooldown_until is not None and ts < cooldown_until:
+                    start_score = 0.0
+                    out = False
                 else:
-                    start_score = max(0.0, start_score - start_step_down)
-                out = start_score >= start_target
+                    if cooldown_until is not None and ts >= cooldown_until:
+                        cooldown_until = None
+                    if val >= start_enter or (start_score > 0.0 and val >= start_hold):
+                        start_score = min(start_target, start_score + start_step_up)
+                    elif start_score > 0.0 and val >= start_dip:
+                        start_score = max(0.0, start_score - start_step_dip)
+                    else:
+                        start_score = max(0.0, start_score - start_step_down)
+                    out = start_score >= start_target
             else:
                 start_score = 0.0
                 if (val > cont_thresh) if cont_strict else (val >= cont_thresh):
@@ -726,7 +745,7 @@ def build_report(trace_path: pathlib.Path) -> str:
             f"max={peak_val:.4f}g at {fmt_ts(peak_ts)}"
         )
         thr_parts = []
-        for thr in (0.12, 0.13, 0.14, 0.15, 0.16, 0.18):
+        for thr in (0.12, 0.13, 0.14, 0.15, 0.16, 0.18, 0.20, 0.22):
             cnt = sum(1 for v in post_idle_vals if v >= thr)
             thr_parts.append(f">={thr:.2f}g:{cnt*params['send_every']}s")
         post_ota_report.append("  Time above 1m_mean thresholds: " + ", ".join(thr_parts))
@@ -772,7 +791,7 @@ def build_report(trace_path: pathlib.Path) -> str:
     out.append(
         f"  ESP YAML: 1s={params['vib_1s_interval']}, 1m_mean={params['vib_1m_interval']}, "
         f"window={params['window_size']}, send_every={params['send_every']}, "
-        f"start_score={int(params['start_target'])}s (enter>={params['start_enter']:.2f}, hold>={params['start_hold']:.2f}, dip>={params['start_dip']:.2f}), "
+        f"start_score={int(params['start_target'])}s (enter>={params['start_enter']:.2f}, hold>={params['start_hold']:.2f}, dip>={params['start_dip']:.2f}, cooldown={int(params['cooldown_s'])}s), "
         f"continue{'>' if params['continue_strict'] else '>='}{params['continue_thresh']:.2f}, off<{params['off_thresh']:.2f}, "
         f"delayed_on={int(params['on_delay_s'])}s, delayed_off={int(params['off_delay_s'])}s"
     )
@@ -840,12 +859,13 @@ def build_report(trace_path: pathlib.Path) -> str:
     if disp:
         out.append(f"  sensor.washermonitor_washer_display_state: {len(disp)} transitions, latest={fmt_ts(disp[-1][0])} -> {disp[-1][1]}")
     out.append("")
-    out.append("--- Detector Comparison (Historical PR #9 & PR #16 vs PR #17 ESP + 300s/900s HA) ---")
+    out.append("--- Detector Comparison (Historical PR #9 & PR #16 vs Current YAML) ---")
     comparisons = [
         ("1) Old PR #9 (raw HA trace; m>0.25 start, DelayedOn 600s -> DelayedOff 600s, live HA guard was 1200s)", pr9_raw, 1200.0, 600.0),
         ("2) Prior PR #16 (continuous ESP across HA restart; start_score 300s, DelayedOn 0s -> DelayedOff 600s, HA guard 1200s)", pr16, 1200.0, 600.0),
         (
-            f"3) PR #17 ESP + PR #18 HA 300s (continuous ESP across HA restart; start_score {int(params['start_target'])}s, "
+            f"3) Current YAML (continuous ESP across HA restart; start_score {int(params['start_target'])}s, "
+            f"enter>={params['start_enter']:.2f}/hold>={params['start_hold']:.2f}/dip>={params['start_dip']:.2f}, "
             f"DelayedOn {int(params['on_delay_s'])}s -> DelayedOff {int(params['off_delay_s'])}s, "
             f"continue{'>' if params['continue_strict'] else '>='}{params['continue_thresh']:.2f}/off<{params['off_thresh']:.2f}, "
             f"HA guard {int(ha_params['min_run_s'])}s)",
@@ -854,13 +874,13 @@ def build_report(trace_path: pathlib.Path) -> str:
             ha_params["finish_offset_s"],
         ),
         (
-            "4) PR #17 ESP + 900s HA guard comparison (continuous ESP across HA restart; explicit 900s check)",
+            "4) Current ESP + 900s HA guard comparison (continuous ESP across HA restart; explicit 900s check)",
             curr,
             900.0,
             ha_params["finish_offset_s"],
         ),
         (
-            "5) PR #17 ESP + 300s HA (naive raw-recorder mode where 03:06:22Z HA restart unavailable resets ESP)",
+            f"5) Current YAML (naive raw-recorder mode where 03:06:22Z HA restart unavailable resets ESP, HA guard {int(ha_params['min_run_s'])}s)",
             curr_raw,
             ha_params["min_run_s"],
             ha_params["finish_offset_s"],
@@ -882,8 +902,8 @@ def build_report(trace_path: pathlib.Path) -> str:
     )
     out.append(
         f"  - Guard/off-delay caveat: HA washer_finished guard is {int(ha_params['min_run_s'])}s total ON duration, "
-        f"which includes ESPHome's {int(params['off_delay_s'])}s delayed_off in normal mode; any normal-mode ESP latch "
-        "satisfies HA >= 300s, so false-positive gating rests on ESPHome's start_score latch."
+        f"which includes ESPHome's {int(params['off_delay_s'])}s delayed_off in normal mode; "
+        f"anything shorter than {int(ha_params['min_run_s'] - params['off_delay_s'])}s of active washing after latch is blocked by HA."
     )
     out.append("  - Privacy: Raw trace resides only in gitignored .washer-private/; no secrets or unrelated entities are stored.")
     return "\n".join(out) + "\n"
