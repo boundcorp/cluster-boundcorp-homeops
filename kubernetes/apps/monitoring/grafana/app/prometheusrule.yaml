@@ -1,0 +1,46 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: grafana-backup-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homeops-grafana-backup
+      rules:
+        - alert: GrafanaBackupPodFailed
+          expr: |
+            kube_pod_status_phase{namespace="monitoring", pod=~"grafana-backup-.*", phase="Failed"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Grafana backup pod failed (even if retry succeeded): {{ $labels.pod }}"
+            description: "Pod monitoring/{{ $labels.pod }} entered Failed phase. Inspect grafana-backup logs."
+        - alert: GrafanaBackupJobFailed
+          expr: |
+            kube_job_failed{namespace="monitoring", job_name=~"grafana-backup-.*", condition="true"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Grafana backup job failed: {{ $labels.job_name }}"
+            description: "CronJob monitoring/grafana-backup job {{ $labels.job_name }} failed after retries."
+        - alert: GrafanaBackupStale
+          expr: |
+            (
+              (time() - kube_cronjob_status_last_successful_time{namespace="monitoring", cronjob="grafana-backup"}) > 36 * 3600
+            )
+            or
+            (
+              kube_cronjob_info{namespace="monitoring", cronjob="grafana-backup"}
+              unless on(namespace, cronjob) kube_cronjob_status_last_successful_time{namespace="monitoring", cronjob="grafana-backup"}
+            )
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Grafana backup is stale (>36h since last successful run)"
+            description: "CronJob monitoring/grafana-backup has not completed successfully in more than 36 hours."

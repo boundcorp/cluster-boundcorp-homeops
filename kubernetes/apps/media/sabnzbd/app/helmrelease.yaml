@@ -78,6 +78,10 @@ spec:
         enabled: true
         mountPath: /media
         existingClaim: slushmedia-data
+    # Pin SABnzbd to ziti alongside media/sabnzbd-backup so NFSv4.2 SQLite
+    # file locks and page cache stay on one kernel host.
+    nodeSelector:
+      kubernetes.io/hostname: ziti
     resources:
       requests:
         cpu: 10m

@@ -56,10 +56,10 @@ except ImportError:  # pragma: no cover - allows offline import in non-boto3 ver
 CHUNK_BYTES = 1024 * 1024
 DEFAULT_SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MULTIPART_PART_BYTES = 16 * 1024 * 1024  # 16 MiB
-DEFAULT_HEAD_CONCURRENCY = 8
-DEFAULT_UPLOAD_CONCURRENCY = 2
+DEFAULT_HEAD_CONCURRENCY = 24
+DEFAULT_UPLOAD_CONCURRENCY = 8
 DEFAULT_MAX_BANDWIDTH = "20MB/s"
-DEFAULT_DEADLINE_SECONDS = 3300
+DEFAULT_DEADLINE_SECONDS = 5400
 RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
@@ -1364,7 +1364,43 @@ def run_upload(
         failed_items: list[str] = []
         run_blob_cache: dict[str, tuple[str, str, int, str]] = {}
 
-        pvc_dirs = sorted(p for p in pvcs_root.iterdir() if p.is_dir() and not p.is_symlink())
+        # Phase 1: Upload verified DB/app snapshots first so critical state is
+        # protected before walking large non-DB PVC trees.
+        for pvc_name, rec in sorted(manifest.get("pvcs", {}).items()):
+            if rec.get("status") != "ok" or "snapshot" not in rec:
+                continue
+            snap = rec["snapshot"]
+            print(f"--- Uploading verified snapshot for {pvc_name} with IfNoneMatch=* ---")
+            try:
+                _upload_snapshot_artifact(
+                    s3=s3,
+                    set_key_prefix=set_key_prefix,
+                    staging_dir=staging_dir,
+                    artifact=snap,
+                    single_put_max_bytes=single_put_max_bytes,
+                    multipart_part_bytes=multipart_part_bytes,
+                )
+                for comp in snap.get("companions", []):
+                    _upload_snapshot_artifact(
+                        s3=s3,
+                        set_key_prefix=set_key_prefix,
+                        staging_dir=staging_dir,
+                        artifact=comp,
+                        single_put_max_bytes=single_put_max_bytes,
+                        multipart_part_bytes=multipart_part_bytes,
+                    )
+                upload_ok += 1
+            except Exception as exc:
+                print(f"ERROR: Failed snapshot upload for {pvc_name}: {exc}", file=sys.stderr)
+                upload_errors += 1
+                failed_items.append(f"snapshot:{pvc_name}")
+
+        # Phase 2: Upload immutable content-addressed non-DB files, deferring
+        # large media/metadata trees (e.g., jellyfin-config) until smaller PVCs complete.
+        pvc_dirs = sorted(
+            (p for p in pvcs_root.iterdir() if p.is_dir() and not p.is_symlink()),
+            key=lambda p: (p.name == "jellyfin-config", p.name),
+        )
         for pvc_dir in pvc_dirs:
             name = pvc_dir.name
             if name not in sync_pvcs:
@@ -1399,35 +1435,6 @@ def run_upload(
                 print(f"ERROR: Failed non-DB upload for {name}: {exc}", file=sys.stderr)
                 upload_errors += 1
                 failed_items.append(name)
-
-        for pvc_name, rec in sorted(manifest.get("pvcs", {}).items()):
-            if rec.get("status") != "ok" or "snapshot" not in rec:
-                continue
-            snap = rec["snapshot"]
-            print(f"--- Uploading verified snapshot for {pvc_name} with IfNoneMatch=* ---")
-            try:
-                _upload_snapshot_artifact(
-                    s3=s3,
-                    set_key_prefix=set_key_prefix,
-                    staging_dir=staging_dir,
-                    artifact=snap,
-                    single_put_max_bytes=single_put_max_bytes,
-                    multipart_part_bytes=multipart_part_bytes,
-                )
-                for comp in snap.get("companions", []):
-                    _upload_snapshot_artifact(
-                        s3=s3,
-                        set_key_prefix=set_key_prefix,
-                        staging_dir=staging_dir,
-                        artifact=comp,
-                        single_put_max_bytes=single_put_max_bytes,
-                        multipart_part_bytes=multipart_part_bytes,
-                    )
-                upload_ok += 1
-            except Exception as exc:
-                print(f"ERROR: Failed snapshot upload for {pvc_name}: {exc}", file=sys.stderr)
-                upload_errors += 1
-                failed_items.append(f"snapshot:{pvc_name}")
 
         def _compute_statuses(u_err: int) -> tuple[str, bool, str]:
             tot = stage_errors + u_err

@@ -33,6 +33,10 @@ spec:
   values:
     deploymentStrategy:
       type: Recreate
+    # Pin Grafana to nova alongside monitoring/grafana-backup so NFSv4.2 SQLite
+    # file locks and page cache stay on one kernel host.
+    nodeSelector:
+      kubernetes.io/hostname: nova
     admin:
       existingSecret: grafana-admin-secret
     env:

@@ -24,7 +24,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 3600
+      activeDeadlineSeconds: 6000
       template:
         spec:
           restartPolicy: Never
@@ -149,13 +149,13 @@ spec:
                 - name: S3_BUCKET
                   value: s3://boundcorp-backups-eu-north-1/homeops-backup-nfs
                 - name: S3_HEAD_CONCURRENCY
-                  value: "8"
+                  value: "24"
                 - name: S3_UPLOAD_CONCURRENCY
-                  value: "2"
+                  value: "8"
                 - name: S3_MAX_BANDWIDTH
                   value: "20MB/s"
                 - name: S3_DEADLINE_SECONDS
-                  value: "3300"
+                  value: "5400"
                 - name: PVCS_ROOT
                   value: /pvcs
                 - name: STAGING_DIR
@@ -177,7 +177,7 @@ spec:
                   memory: 512Mi
                 limits:
                   cpu: "1"
-                  memory: 1Gi
+                  memory: 1536Mi
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts

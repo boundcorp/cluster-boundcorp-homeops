@@ -641,7 +641,7 @@ class ManifestPolicyTests(unittest.TestCase):
         self.assertEqual(cron["spec"]["concurrencyPolicy"], "Forbid")
         self.assertEqual(cron["spec"]["timeZone"], "America/Los_Angeles")
         self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["backoffLimit"], 1)
-        self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"], 3600)
+        self.assertEqual(cron["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"], 6000)
         self.assertFalse(pod_spec["automountServiceAccountToken"])
 
         init_img = pod_spec["initContainers"][0]["image"]
@@ -667,7 +667,9 @@ class ManifestPolicyTests(unittest.TestCase):
 
         upload_env = {e["name"]: e.get("value") for e in pod_spec["containers"][0].get("env", [])}
         self.assertEqual(upload_env.get("HOME"), "/tmp")
-        self.assertEqual(upload_env.get("S3_DEADLINE_SECONDS"), "3300")
+        self.assertEqual(upload_env.get("S3_HEAD_CONCURRENCY"), "24")
+        self.assertEqual(upload_env.get("S3_UPLOAD_CONCURRENCY"), "8")
+        self.assertEqual(upload_env.get("S3_DEADLINE_SECONDS"), "5400")
 
         stage_res = pod_spec["initContainers"][0]["resources"]
         upload_res = pod_spec["containers"][0]["resources"]
@@ -694,15 +696,27 @@ class ManifestPolicyTests(unittest.TestCase):
 
         pod_spec = jf["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         self.assertEqual(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "nova")
-        self.assertEqual(pod_spec["securityContext"]["runAsUser"], 568)
-        self.assertEqual(pod_spec["securityContext"]["runAsGroup"], 568)
-        self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
         self.assertEqual(pod_spec["securityContext"]["fsGroup"], 568)
+
+        init_c = pod_spec["initContainers"][0]
+        self.assertEqual(init_c["name"], "fix-backup-dir-perms")
+        self.assertIn("@sha256:", init_c["image"])
+        self.assertEqual(init_c["securityContext"]["runAsUser"], 0)
+        self.assertTrue(init_c["securityContext"]["readOnlyRootFilesystem"])
+        self.assertFalse(init_c["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(init_c["securityContext"]["capabilities"]["drop"], ["ALL"])
+        self.assertEqual(set(init_c["securityContext"]["capabilities"]["add"]), {"CHOWN", "FOWNER"})
+        init_cmd = "\n".join(init_c["command"])
+        self.assertIn("/config/backups", init_cmd)
+        self.assertIn("568", init_cmd)
+        self.assertNotIn("rmtree", init_cmd)
 
         c0 = pod_spec["containers"][0]
         self.assertIn("@sha256:", c0["image"])
         self.assertEqual(c0["securityContext"]["runAsUser"], 568)
+        self.assertEqual(c0["securityContext"]["runAsGroup"], 568)
         self.assertTrue(c0["securityContext"]["runAsNonRoot"])
+        self.assertTrue(c0["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(c0["securityContext"]["capabilities"]["drop"], ["ALL"])
         self.assertNotIn("add", c0["securityContext"]["capabilities"])
 
@@ -777,6 +791,12 @@ class ManifestPolicyTests(unittest.TestCase):
             "kubernetes/apps/backups/restore-check/job-template.yaml",
             "kubernetes/apps/media/jellyfin/app/jellyfin-backup.yaml",
             "kubernetes/apps/media/jellyfin/app/prometheusrule.yaml",
+            "kubernetes/apps/home/frigate/app/frigate-backup.yaml",
+            "kubernetes/apps/home/frigate/app/prometheusrule.yaml",
+            "kubernetes/apps/monitoring/grafana/app/grafana-backup.yaml",
+            "kubernetes/apps/monitoring/grafana/app/prometheusrule.yaml",
+            "kubernetes/apps/media/sabnzbd/app/sabnzbd-backup.yaml",
+            "kubernetes/apps/media/sabnzbd/app/prometheusrule.yaml",
         ):
             text = (REPO_ROOT / rel).read_text()
             self.assertNotIn("--delete", text, f"--delete must not appear in {rel}")
@@ -804,6 +824,104 @@ class ManifestPolicyTests(unittest.TestCase):
         self.assertIn('condition="true"', alerts["PvcBackupJobFailed"]["expr"])
         self.assertIn("PvcBackupStale", alerts)
         self.assertIn("kube_cronjob_info", alerts["PvcBackupStale"]["expr"])
+
+    def test_app_exporter_cronjobs_node_pinning_and_loki_dashboards(self):
+        cases = (
+            (
+                "kubernetes/apps/home/frigate/app/frigate-backup.yaml",
+                "kubernetes/apps/home/frigate/app/prometheusrule.yaml",
+                "kubernetes/apps/home/frigate/app/kustomization.yaml",
+                "kubernetes/apps/home/frigate/app/helm-release.yaml",
+                "home",
+                "nova",
+                1133,
+                "frigate-config-v1",
+                ("FrigateBackupPodFailed", "FrigateBackupJobFailed", "FrigateBackupStale"),
+                True,
+            ),
+            (
+                "kubernetes/apps/monitoring/grafana/app/grafana-backup.yaml",
+                "kubernetes/apps/monitoring/grafana/app/prometheusrule.yaml",
+                "kubernetes/apps/monitoring/grafana/app/kustomization.yaml",
+                "kubernetes/apps/monitoring/grafana/app/helmrelease.yaml",
+                "monitoring",
+                "nova",
+                472,
+                "grafana",
+                ("GrafanaBackupPodFailed", "GrafanaBackupJobFailed", "GrafanaBackupStale"),
+                False,
+            ),
+            (
+                "kubernetes/apps/media/sabnzbd/app/sabnzbd-backup.yaml",
+                "kubernetes/apps/media/sabnzbd/app/prometheusrule.yaml",
+                "kubernetes/apps/media/sabnzbd/app/kustomization.yaml",
+                "kubernetes/apps/media/sabnzbd/app/helmrelease.yaml",
+                "media",
+                "ziti",
+                568,
+                "sabnzbd-config",
+                ("SabnzbdBackupPodFailed", "SabnzbdBackupJobFailed", "SabnzbdBackupStale"),
+                False,
+            ),
+        )
+        for cj_path, rule_path, ks_path, hr_path, ns, node, uid, pvc_claim, expected_alerts, need_vec0 in cases:
+            cj = yaml.safe_load((REPO_ROOT / cj_path).read_text())
+            self.assertEqual(cj["metadata"]["namespace"], ns)
+            self.assertEqual(cj["spec"]["timeZone"], "America/Los_Angeles")
+            self.assertEqual(cj["spec"]["concurrencyPolicy"], "Forbid")
+            pod_spec = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+            self.assertEqual(pod_spec["nodeSelector"]["kubernetes.io/hostname"], node)
+            self.assertEqual(pod_spec["securityContext"]["runAsUser"], uid)
+            self.assertEqual(pod_spec["securityContext"]["runAsGroup"], uid)
+            self.assertEqual(pod_spec["securityContext"]["fsGroup"], uid)
+            self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
+            c0 = pod_spec["containers"][0]
+            self.assertIn("@sha256:", c0["image"])
+            self.assertEqual(c0["securityContext"]["runAsUser"], uid)
+            self.assertTrue(c0["securityContext"]["readOnlyRootFilesystem"])
+            self.assertEqual(c0["securityContext"]["capabilities"]["drop"], ["ALL"])
+            cmd_text = "\n".join(c0["command"])
+            self.assertIn("PRAGMA integrity_check", cmd_text)
+            self.assertIn("PRAGMA quick_check", cmd_text)
+            self.assertNotIn("rmtree", cmd_text)
+            if need_vec0:
+                self.assertIn("/usr/local/lib/vec0", cmd_text)
+            pvc_claims = [
+                v["persistentVolumeClaim"]["claimName"]
+                for v in pod_spec["volumes"]
+                if "persistentVolumeClaim" in v
+            ]
+            self.assertEqual(pvc_claims, [pvc_claim])
+
+            hr = yaml.safe_load((REPO_ROOT / hr_path).read_text())
+            self.assertEqual(hr["spec"]["values"]["nodeSelector"]["kubernetes.io/hostname"], node)
+
+            ks = yaml.safe_load((REPO_ROOT / ks_path).read_text())
+            self.assertIn(f"./{Path(cj_path).name}" if ks_path.endswith("grafana/app/kustomization.yaml") or ks_path.endswith("sabnzbd/app/kustomization.yaml") else Path(cj_path).name, ks["resources"])
+            self.assertIn(f"./{Path(rule_path).name}" if ks_path.endswith("grafana/app/kustomization.yaml") or ks_path.endswith("sabnzbd/app/kustomization.yaml") else Path(rule_path).name, ks["resources"])
+
+            rule = yaml.safe_load((REPO_ROOT / rule_path).read_text())
+            alerts = {r["alert"]: r for r in rule["spec"]["groups"][0]["rules"]}
+            for alert_name in expected_alerts:
+                self.assertIn(alert_name, alerts)
+
+        loki_dash_dir = REPO_ROOT / "kubernetes/apps/monitoring/loki/app/dashboard"
+        loki_ks_text = (loki_dash_dir / "kustomization.yaml").read_text()
+        self.assertNotIn("http://", loki_ks_text)
+        self.assertNotIn("https://", loki_ks_text)
+        loki_ks = yaml.safe_load(loki_ks_text)
+        self.assertEqual(len(loki_ks["configMapGenerator"]), 10)
+        self.assertEqual(loki_ks["generatorOptions"]["labels"]["grafana_dashboard"], "true")
+        self.assertEqual(loki_ks["generatorOptions"]["annotations"]["grafana_folder"], "Loki")
+        self.assertEqual(
+            loki_ks["generatorOptions"]["annotations"]["kustomize.toolkit.fluxcd.io/substitute"],
+            "disabled",
+        )
+        for gen in loki_ks["configMapGenerator"]:
+            for fname in gen["files"]:
+                fpath = loki_dash_dir / fname
+                self.assertTrue(fpath.is_file(), f"Missing vendored dashboard {fpath}")
+                json.loads(fpath.read_text(encoding="utf-8"))
 
 
 @unittest.skipIf(Stubber is None, "boto3/botocore is required for SDK model Stubber validation")
@@ -1303,6 +1421,104 @@ class ConcurrentWalAndStagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pvc_backup.verify_sqlite_offline(corrupted, require_vec0=True)
 
+    def test_non_sqlite_db_files_allowed_while_real_sqlite_and_sidecars_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+
+            # 1. Real Mosquitto binary persistence header + ESPHome JSON usage.db & build cache -> allowed
+            (pvcs / "mosquitto-config").mkdir(parents=True)
+            (pvcs / "mosquitto-config/mosquitto.db").write_bytes(b"\x00\xb5\x00mosquitto db\x00" + b"\x00" * 32)
+            (pvcs / "esphome-config/.esphome/platformio/cache/downloads").mkdir(parents=True)
+            (pvcs / "esphome-config/.esphome/platformio/cache/downloads/usage.db").write_text('{"de32ce4d": 1}\n')
+            (pvcs / "esphome-config/.esphome/build/node").mkdir(parents=True)
+            (pvcs / "esphome-config/.esphome/build/node/firmware.bin").write_bytes(b"bin")
+            (pvcs / "esphome-config/washermonitor.yaml").write_text("esphome: {}\n")
+
+            m_ok = pvc_backup.stage_backups(pvcs, root / "staging-ok", run_id="non-sqlite-ok")
+            self.assertEqual(m_ok["staging_status"], "succeeded", m_ok["errors"])
+            self.assertEqual(m_ok["pvcs"]["mosquitto-config"]["status"], "ok")
+            self.assertTrue(m_ok["pvcs"]["mosquitto-config"]["sync_non_db"])
+            self.assertEqual(m_ok["pvcs"]["esphome-config"]["status"], "ok")
+            self.assertTrue(m_ok["pvcs"]["esphome-config"]["sync_non_db"])
+
+            # 2. Real SQLite .db, truncated SQLite prefix, empty 0-byte .db, or -wal sidecar -> still fail closed
+            (pvcs / "mosquitto-config/real_sqlite.db").write_bytes(b"SQLite format 3\x00real")
+            (pvcs / "esphome-config/truncated.db").write_bytes(b"SQLite")
+            (pvcs / "birdweather-media").mkdir(parents=True)
+            (pvcs / "birdweather-media/empty.db").write_bytes(b"")
+            (pvcs / "recipes-media").mkdir(parents=True)
+            (pvcs / "recipes-media/orphan.db-wal").write_bytes(b"wal-data")
+
+            m_bad = pvc_backup.stage_backups(pvcs, root / "staging-bad", run_id="real-sqlite-fail")
+            self.assertEqual(m_bad["staging_status"], "failed")
+            for bad_pvc in ("mosquitto-config", "esphome-config", "birdweather-media", "recipes-media"):
+                self.assertEqual(m_bad["pvcs"][bad_pvc]["status"], "failed")
+                self.assertEqual(m_bad["pvcs"][bad_pvc]["failure_reason"], "unexpected_sqlite")
+                self.assertFalse(m_bad["pvcs"][bad_pvc]["sync_non_db"])
+
+    def test_exported_sqlite_snapshots_stage_cleanly_without_sibling_companions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+
+            # Grafana: 2 historical exports -> only newest staged, zero sibling companions
+            g_old = pvcs / "grafana/backups/grafana-2026-12-24T234000Z.db"
+            g_new = pvcs / "grafana/backups/grafana-2026-12-25T234000Z.db"
+            _create_sqlite_db(g_old, table="dashboard", rows=[(1, "OLD")])
+            _create_sqlite_db(g_new, table="dashboard", rows=[(1, "NEW"), (2, "NEW2")])
+            os.utime(g_old, (1798155600.0, 1798155600.0))
+            os.utime(g_new, (1798242000.0, 1798242000.0))
+            (pvcs / "grafana/grafana.db").write_bytes(b"SQLite format 3\x00live")
+
+            # SABnzbd: 2 historical exports -> only newest staged, zero sibling companions
+            s_old = pvcs / "sabnzbd-config/admin/backups/history1-2026-12-24T234500Z.db"
+            s_new = pvcs / "sabnzbd-config/admin/backups/history1-2026-12-25T234500Z.db"
+            _create_sqlite_db(s_old, table="history", rows=[(1, "OLD_JOB")])
+            _create_sqlite_db(s_new, table="history", rows=[(1, "JOB_1")])
+            os.utime(s_old, (1798155900.0, 1798155900.0))
+            os.utime(s_new, (1798242300.0, 1798242300.0))
+            (pvcs / "sabnzbd-config/admin/history1.db").write_bytes(b"SQLite format 3\x00live")
+
+            # Frigate: 2 historical exports when vec0 runtime is installed
+            vec_ext = pvc_backup._resolve_vec0_path()
+            if vec_ext is not None:
+                f_old_live = root / "f_old_live.db"
+                f_new_live = root / "f_new_live.db"
+                _create_realistic_frigate_vec0_db(f_old_live, vec_ext)
+                _create_realistic_frigate_vec0_db(f_new_live, vec_ext)
+                f_old = pvcs / "frigate-config/backups/frigate-2026-12-24T233500Z.db"
+                f_new = pvcs / "frigate-config/backups/frigate-2026-12-25T233500Z.db"
+                f_old.parent.mkdir(parents=True, exist_ok=True)
+                for src_p, dst_p in ((f_old_live, f_old), (f_new_live, f_new)):
+                    sc = sqlite3.connect(f"file:{src_p}?mode=ro", uri=True)
+                    dc = sqlite3.connect(str(dst_p))
+                    try:
+                        sc.backup(dc)
+                    finally:
+                        dc.close()
+                        sc.close()
+                os.utime(f_old, (1798155300.0, 1798155300.0))
+                os.utime(f_new, (1798241700.0, 1798241700.0))
+
+            staging = root / "staging"
+            manifest = pvc_backup.stage_backups(pvcs, staging, run_id="20261226T080000Z-exporters", now_ts=1798272000.0)
+            self.assertEqual(manifest["staging_status"], "succeeded", manifest["errors"])
+            self.assertEqual(manifest["errors"], [])
+            for pvc_name, expected_name in (
+                ("grafana", "grafana-2026-12-25T234000Z.db"),
+                ("sabnzbd-config", "history1-2026-12-25T234500Z.db"),
+            ):
+                rec = manifest["pvcs"][pvc_name]
+                self.assertEqual(rec["status"], "ok")
+                self.assertTrue(rec["snapshot"]["source_relpath"].endswith(expected_name))
+                self.assertNotIn("companions", rec["snapshot"])
+            if vec_ext is not None:
+                frec = manifest["pvcs"]["frigate-config"]
+                self.assertEqual(frec["status"], "ok")
+                self.assertTrue(frec["snapshot"]["source_relpath"].endswith("frigate-2026-12-25T233500Z.db"))
+                self.assertNotIn("companions", frec["snapshot"])
+
 
 @unittest.skipIf(boto3 is None, "boto3/botocore is required for HTTP S3 emulator tests")
 class VersionedHTTPMockS3Tests(unittest.TestCase):
@@ -1725,6 +1941,54 @@ class VersionedHTTPMockS3Tests(unittest.TestCase):
             self.assertNotEqual(rc3, 0)
             self.assertNotIn(mut_key, self._s3_bucket())
             self.assertNotIn(mut_key, self.state.completed_uploads)
+
+    def test_upload_prioritizes_snapshots_first_and_defers_jellyfin_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = self._build_basic_pvcs(root)
+            (pvcs / "zwave-js-ui-config").mkdir(parents=True)
+            (pvcs / "zwave-js-ui-config/settings.json").write_text('{"zwave": true}\n')
+            jf_db = root / "jf.db"
+            _create_sqlite_db(jf_db, table="TypedBaseItems", rows=[(1, "J1")])
+            (pvcs / "jellyfin-config/backups/2026-12-25T233000Z").mkdir(parents=True)
+            shutil.copy2(jf_db, pvcs / "jellyfin-config/backups/2026-12-25T233000Z/jellyfin.db")
+            (pvcs / "jellyfin-config/log").mkdir(parents=True)
+            (pvcs / "jellyfin-config/log/log_20261225.log").write_text("active midnight log\n")
+            (pvcs / "jellyfin-config/metadata").mkdir(parents=True)
+            (pvcs / "jellyfin-config/metadata/poster.jpg").write_bytes(b"IMG-BYTES")
+
+            staging = root / "staging"
+            m = pvc_backup.stage_backups(pvcs, staging, run_id="20261226T080000Z-prio", now_ts=1798272000.0)
+            self.assertEqual(m["staging_status"], "succeeded", m["errors"])
+
+            rc = s3_upload.run_upload(
+                pvcs,
+                staging,
+                "s3://boundcorp-backups-eu-north-1/homeops-backup-nfs",
+                "2026-12-26",
+                "20261226T080000Z-prio",
+                0,
+                max_bandwidth="0",
+            )
+            self.assertEqual(rc, 0)
+
+            put_order = list(self.state.put_calls)
+            ha_snap_idx = next(i for i, k in enumerate(put_order) if "/snapshots/home-assistant-config/" in k)
+            jf_snap_idx = next(i for i, k in enumerate(put_order) if "/snapshots/jellyfin-config/" in k)
+            zwave_idx = next(i for i, k in enumerate(put_order) if "/files-index/zwave-js-ui-config.json" in k)
+            jf_idx = next(i for i, k in enumerate(put_order) if "/files-index/jellyfin-config.json" in k)
+
+            self.assertLess(ha_snap_idx, zwave_idx)
+            self.assertLess(jf_snap_idx, zwave_idx)
+            self.assertLess(zwave_idx, jf_idx)
+
+            # Verify jellyfin-config/log/* was excluded from files-index
+            jf_index = json.loads(
+                self._read_s3_version(
+                    "homeops-backup-nfs/sets/2026-12-26/20261226T080000Z-prio/files-index/jellyfin-config.json"
+                )
+            )
+            self.assertEqual([e["relpath"] for e in jf_index["files"]], ["metadata/poster.jpg"])
 
 
 class PinnedContainerAndScaleTests(unittest.TestCase):
