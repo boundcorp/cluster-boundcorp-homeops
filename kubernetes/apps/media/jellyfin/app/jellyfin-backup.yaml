@@ -21,15 +21,48 @@ spec:
           automountServiceAccountToken: false
           enableServiceLinks: false
           securityContext:
-            runAsUser: 568
-            runAsGroup: 568
-            runAsNonRoot: true
             fsGroup: 568
             fsGroupChangePolicy: OnRootMismatch
           # Schedule on the same node as Jellyfin so NFSv4.2 WAL -shm page cache
           # and POSIX locks stay within one kernel host.
           nodeSelector:
             kubernetes.io/hostname: nova
+          initContainers:
+            - name: fix-backup-dir-perms
+              image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+              command:
+                - python3
+                - -c
+                - |
+                  import os
+                  from pathlib import Path
+
+                  backup_root = Path("/config/backups")
+                  backup_root.mkdir(parents=True, exist_ok=True)
+                  st = backup_root.stat()
+                  if (st.st_uid, st.st_gid) != (568, 568):
+                      os.chown(backup_root, 568, 568)
+                  if (st.st_mode & 0o7777) != 0o2775:
+                      os.chmod(backup_root, 0o2775)
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                runAsNonRoot: false
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                  add: ["CHOWN", "FOWNER"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+              volumeMounts:
+                - name: config
+                  mountPath: /config
           containers:
             - name: backup
               image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
