@@ -1,0 +1,125 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: frigate-backup
+  namespace: home
+spec:
+  schedule: "35 23 * * *"  # Daily at 23:35 America/Los_Angeles (before midnight pvc-backup)
+  timeZone: America/Los_Angeles
+  startingDeadlineSeconds: 600
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsUser: 1133
+            runAsGroup: 1133
+            runAsNonRoot: true
+            fsGroup: 1133
+            fsGroupChangePolicy: OnRootMismatch
+          # Schedule on the same node as Frigate so NFSv4.2 WAL -shm page cache
+          # and POSIX locks stay within one kernel host.
+          nodeSelector:
+            kubernetes.io/hostname: nova
+          containers:
+            - name: backup
+              image: ghcr.io/blakeblackshear/frigate:0.18.2@sha256:fd60f99ffd4eb6c42360ed4e14953e270586f239309ab3983e55b2e97ffac09a
+              env:
+                - name: TMPDIR
+                  value: /tmp
+              command:
+                - python3
+                - -c
+                - |
+                  import os, re, shutil, sqlite3
+                  from datetime import datetime, timezone
+                  from pathlib import Path
+
+                  stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+                  filename = f"frigate-{stamp}.db"
+                  backup_dir = Path("/data/backups")
+                  tmp_dir = Path("/tmp/frigate-backup")
+                  tmp_dir.mkdir(parents=True, exist_ok=True)
+                  backup_dir.mkdir(parents=True, exist_ok=True)
+
+                  src = Path("/data/frigate.db")
+                  if not src.is_file():
+                      raise RuntimeError("Required /data/frigate.db missing; refusing silent skip")
+
+                  tmp_db = tmp_dir / filename
+                  dst_db = backup_dir / filename
+                  src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30.0)
+                  dst_conn = sqlite3.connect(str(tmp_db))
+                  try:
+                      src_conn.backup(dst_conn)
+                  finally:
+                      dst_conn.close()
+                      src_conn.close()
+
+                  chk_conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+                  try:
+                      chk_conn.enable_load_extension(True)
+                      try:
+                          chk_conn.load_extension("/usr/local/lib/vec0")
+                      finally:
+                          chk_conn.enable_load_extension(False)
+                      vec_ver = chk_conn.execute("SELECT vec_version();").fetchone()[0]
+                      integrity = [r[0] for r in chk_conn.execute("PRAGMA integrity_check;").fetchall()]
+                      if integrity != ["ok"]:
+                          raise RuntimeError(f"Offline integrity_check failed for {filename}: {integrity}")
+                      quick = [r[0] for r in chk_conn.execute("PRAGMA quick_check;").fetchall()]
+                      if quick != ["ok"]:
+                          raise RuntimeError(f"Offline quick_check failed for {filename}: {quick}")
+                      for tbl, sql in chk_conn.execute(
+                          "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+                      ).fetchall():
+                          if sql and re.search(r"\bUSING\s+vec0\b", sql, re.IGNORECASE):
+                              escaped = tbl.replace('"', '""')
+                              chk_conn.execute(f'SELECT COUNT(*) FROM "{escaped}";').fetchone()
+                  finally:
+                      chk_conn.close()
+
+                  staged = backup_dir / f".{filename}.tmp"
+                  shutil.copy2(tmp_db, staged)
+                  os.replace(staged, dst_db)
+                  print(f"Verified and backed up {filename} (vec0={vec_ver}): {dst_db.stat().st_size} bytes")
+
+                  retained = sorted(backup_dir.glob("frigate-*.db"))
+                  for old in retained[:-7]:
+                      old.unlink()
+              securityContext:
+                runAsUser: 1133
+                runAsGroup: 1133
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: frigate-config-v1
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Gi

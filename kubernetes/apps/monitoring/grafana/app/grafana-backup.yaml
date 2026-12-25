@@ -1,0 +1,113 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: grafana-backup
+  namespace: monitoring
+spec:
+  schedule: "40 23 * * *"  # Daily at 23:40 America/Los_Angeles (before midnight pvc-backup)
+  timeZone: America/Los_Angeles
+  startingDeadlineSeconds: 600
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsUser: 472
+            runAsGroup: 472
+            runAsNonRoot: true
+            fsGroup: 472
+            fsGroupChangePolicy: OnRootMismatch
+          # Schedule on the same node as Grafana so NFSv4.2 locks and page cache
+          # stay within one kernel host.
+          nodeSelector:
+            kubernetes.io/hostname: nova
+          containers:
+            - name: backup
+              image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+              env:
+                - name: TMPDIR
+                  value: /tmp
+              command:
+                - python3
+                - -c
+                - |
+                  import os, shutil, sqlite3
+                  from datetime import datetime, timezone
+                  from pathlib import Path
+
+                  stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+                  filename = f"grafana-{stamp}.db"
+                  backup_dir = Path("/var/lib/grafana/backups")
+                  tmp_dir = Path("/tmp/grafana-backup")
+                  tmp_dir.mkdir(parents=True, exist_ok=True)
+                  backup_dir.mkdir(parents=True, exist_ok=True)
+
+                  src = Path("/var/lib/grafana/grafana.db")
+                  if not src.is_file():
+                      raise RuntimeError("Required /var/lib/grafana/grafana.db missing; refusing silent skip")
+
+                  tmp_db = tmp_dir / filename
+                  dst_db = backup_dir / filename
+                  src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30.0)
+                  dst_conn = sqlite3.connect(str(tmp_db))
+                  try:
+                      src_conn.backup(dst_conn)
+                  finally:
+                      dst_conn.close()
+                      src_conn.close()
+
+                  chk_conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+                  try:
+                      integrity = [r[0] for r in chk_conn.execute("PRAGMA integrity_check;").fetchall()]
+                      if integrity != ["ok"]:
+                          raise RuntimeError(f"Offline integrity_check failed for {filename}: {integrity}")
+                      quick = [r[0] for r in chk_conn.execute("PRAGMA quick_check;").fetchall()]
+                      if quick != ["ok"]:
+                          raise RuntimeError(f"Offline quick_check failed for {filename}: {quick}")
+                  finally:
+                      chk_conn.close()
+
+                  staged = backup_dir / f".{filename}.tmp"
+                  shutil.copy2(tmp_db, staged)
+                  os.replace(staged, dst_db)
+                  print(f"Verified and backed up {filename}: {dst_db.stat().st_size} bytes")
+
+                  retained = sorted(backup_dir.glob("grafana-*.db"))
+                  for old in retained[:-7]:
+                      old.unlink()
+              securityContext:
+                runAsUser: 472
+                runAsGroup: 472
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: storage
+                  mountPath: /var/lib/grafana
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: storage
+              persistentVolumeClaim:
+                claimName: grafana
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi

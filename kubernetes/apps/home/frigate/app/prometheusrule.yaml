@@ -1,0 +1,46 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: frigate-backup-alerts
+  namespace: home
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homeops-frigate-backup
+      rules:
+        - alert: FrigateBackupPodFailed
+          expr: |
+            kube_pod_status_phase{namespace="home", pod=~"frigate-backup-.*", phase="Failed"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Frigate backup pod failed (even if retry succeeded): {{ $labels.pod }}"
+            description: "Pod home/{{ $labels.pod }} entered Failed phase. Inspect frigate-backup logs."
+        - alert: FrigateBackupJobFailed
+          expr: |
+            kube_job_failed{namespace="home", job_name=~"frigate-backup-.*", condition="true"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Frigate backup job failed: {{ $labels.job_name }}"
+            description: "CronJob home/frigate-backup job {{ $labels.job_name }} failed after retries."
+        - alert: FrigateBackupStale
+          expr: |
+            (
+              (time() - kube_cronjob_status_last_successful_time{namespace="home", cronjob="frigate-backup"}) > 36 * 3600
+            )
+            or
+            (
+              kube_cronjob_info{namespace="home", cronjob="frigate-backup"}
+              unless on(namespace, cronjob) kube_cronjob_status_last_successful_time{namespace="home", cronjob="frigate-backup"}
+            )
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Frigate backup is stale (>36h since last successful run)"
+            description: "CronJob home/frigate-backup has not completed successfully in more than 36 hours."

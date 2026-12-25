@@ -1,0 +1,46 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sabnzbd-backup-alerts
+  namespace: media
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homeops-sabnzbd-backup
+      rules:
+        - alert: SabnzbdBackupPodFailed
+          expr: |
+            kube_pod_status_phase{namespace="media", pod=~"sabnzbd-backup-.*", phase="Failed"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "SABnzbd backup pod failed (even if retry succeeded): {{ $labels.pod }}"
+            description: "Pod media/{{ $labels.pod }} entered Failed phase. Inspect sabnzbd-backup logs."
+        - alert: SabnzbdBackupJobFailed
+          expr: |
+            kube_job_failed{namespace="media", job_name=~"sabnzbd-backup-.*", condition="true"} > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "SABnzbd backup job failed: {{ $labels.job_name }}"
+            description: "CronJob media/sabnzbd-backup job {{ $labels.job_name }} failed after retries."
+        - alert: SabnzbdBackupStale
+          expr: |
+            (
+              (time() - kube_cronjob_status_last_successful_time{namespace="media", cronjob="sabnzbd-backup"}) > 36 * 3600
+            )
+            or
+            (
+              kube_cronjob_info{namespace="media", cronjob="sabnzbd-backup"}
+              unless on(namespace, cronjob) kube_cronjob_status_last_successful_time{namespace="media", cronjob="sabnzbd-backup"}
+            )
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "SABnzbd backup is stale (>36h since last successful run)"
+            description: "CronJob media/sabnzbd-backup has not completed successfully in more than 36 hours."

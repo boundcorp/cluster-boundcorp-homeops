@@ -67,7 +67,14 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     "esphome-config": PvcPolicy(
         name="esphome-config",
         strategy="sync",
-        note="YAML configs, git repo, and secrets; no SQLite stores.",
+        exclude_patterns=(
+            ".esphome/platformio/cache/*",
+            ".esphome/build/*",
+        ),
+        note=(
+            "YAML configs, git repo, and secrets; regenerable PlatformIO download cache "
+            "(including JSON usage.db) and build artifacts excluded."
+        ),
     ),
     "filebrowser-config": PvcPolicy(
         name="filebrowser-config",
@@ -83,9 +90,8 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         expected_live_dbs=("frigate.db", "backup.db"),
         require_vec0=True,
         note=(
-            "Frigate 0.18.2 runs SqliteVecQueueDatabase (WAL + vec0) on nova NFSv4.2 (local_lock=none) "
-            "without a built-in DB backup API. Raw copy and readOnly/cross-node/immutable=1 reads are unsafe; "
-            "requires app-supported consistent snapshot export to /data/backups/frigate-*.db."
+            "Uses daily home/frigate-backup CronJob (same-node sqlite3.backup() + vec0 integrity_check "
+            "on nova) exported to /data/backups/frigate-*.db; excludes live *.db* from raw sync."
         ),
     ),
     "grafana": PvcPolicy(
@@ -96,9 +102,8 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("grafana.db",),
         note=(
-            "Grafana uses SQLite rollback-journal grafana.db on NFSv4.2 without node pinning or "
-            "a full-DB HTTP backup API; raw copy can tear mid-transaction. Requires safe "
-            "app-supported snapshot export to backups/grafana-*.db."
+            "Uses daily monitoring/grafana-backup CronJob (same-node sqlite3.backup() on nova) "
+            "exported to /var/lib/grafana/backups/grafana-*.db; excludes live grafana.db* from raw sync."
         ),
     ),
     "home-assistant-config": PvcPolicy(
@@ -109,11 +114,17 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         wal_member="data/home-assistant_v2.db-wal",
         max_age_hours=36.0,
         exclude_patterns=SQLITE_RAW_PATTERNS
-        + ("home-assistant_v2.db.corrupt.*", "backups/Custom_backup_*.tar", "backups/*.tmp"),
+        + (
+            "home-assistant_v2.db.corrupt.*",
+            "home-assistant_v2.db*.corrupt.*",
+            "backups/Custom_backup_*.tar",
+            "backups/*.tmp",
+            "home-assistant.log*",
+        ),
         expected_live_dbs=("home-assistant_v2.db",),
         note=(
             "Uses HA daily Custom_backup_*.tar created by recorder async_pre_backup lock_database(); "
-            "stages latest verified tar and excludes live/corrupt DB files from raw sync."
+            "stages latest verified tar and excludes live/corrupt DB files and active logs from raw sync."
         ),
     ),
     "jellyfin-config": PvcPolicy(
@@ -121,17 +132,17 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         strategy="app_export_dir_sqlite",
         export_glob="backups/*/jellyfin.db",
         max_age_hours=36.0,
-        exclude_patterns=SQLITE_RAW_PATTERNS + ("backups/*",),
+        exclude_patterns=SQLITE_RAW_PATTERNS + ("backups/*", "log/*"),
         expected_live_dbs=("data/jellyfin.db", "data/library.db.old"),
         note=(
             "Uses daily media/jellyfin-backup CronJob (.backup on nova) snapshots under backups/<date>/; "
-            "excludes live data/*.db* from raw sync."
+            "excludes live data/*.db* and active server/ffmpeg logs from raw sync."
         ),
     ),
     "mosquitto-config": PvcPolicy(
         name="mosquitto-config",
         strategy="sync",
-        note="Broker config/data directory; no SQLite stores.",
+        note="Broker config/data directory; mosquitto.db uses Mosquitto binary persistence (non-SQLite).",
     ),
     "radarr-config": PvcPolicy(
         name="radarr-config",
@@ -139,11 +150,11 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         export_glob="Backups/scheduled/radarr_backup_*.zip",
         db_member="radarr.db",
         max_age_hours=192.0,
-        exclude_patterns=SQLITE_RAW_PATTERNS + ("Backups/scheduled/*.zip",),
+        exclude_patterns=SQLITE_RAW_PATTERNS + ("Backups/scheduled/*.zip", "logs/*"),
         expected_live_dbs=("radarr.db", "logs.db"),
         note=(
             "Uses Radarr native scheduled backup zip (radarr.db + config.xml); excludes live "
-            "radarr.db* and logs.db* from raw sync."
+            "radarr.db*, logs.db*, and active logs from raw sync."
         ),
     ),
     "recipes-media": PvcPolicy(
@@ -164,9 +175,8 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         exclude_patterns=SQLITE_RAW_PATTERNS,
         expected_live_dbs=("admin/history1.db",),
         note=(
-            "SABnzbd 5.1.3 runs rollback-journal admin/history1.db on NFSv4.2 (local_lock=none) without "
-            "node pinning; create_config_backup reads history1.db via raw open(..., 'rb') without DB_LOCK "
-            "or sqlite3.backup(). Requires safe consistent snapshot export to admin/backups/history1-*.db."
+            "Uses daily media/sabnzbd-backup CronJob (same-node sqlite3.backup() on ziti) "
+            "exported to /config/admin/backups/history1-*.db; excludes live history1.db* from raw sync."
         ),
     ),
     "satisfactory-backups": PvcPolicy(
@@ -185,11 +195,11 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
         export_glob="Backups/scheduled/sonarr_backup_*.zip",
         db_member=None,
         max_age_hours=192.0,
-        exclude_patterns=SQLITE_RAW_PATTERNS + ("Backups/scheduled/*.zip",),
+        exclude_patterns=SQLITE_RAW_PATTERNS + ("Backups/scheduled/*.zip", "logs/*"),
         expected_live_dbs=("sonarr.db", "logs.db"),
         note=(
             "Sonarr active DB is in PostgreSQL (backed up by pgBackRest); native backup zip holds "
-            "config.xml + INFO. Legacy sonarr.db* (frozen 2026-02-08) excluded from raw sync."
+            "config.xml + INFO. Legacy sonarr.db* (frozen 2026-02-08) and active logs excluded from raw sync."
         ),
     ),
     "speakr-instance": PvcPolicy(
@@ -383,6 +393,29 @@ def verify_sqlite_offline(
     return result
 
 
+def _is_sqlite_file(path: Path) -> bool:
+    """Return True if path is a SQLite database (by magic header) or WAL/SHM/journal sidecar.
+
+    Fails closed (returns True) on unreadable/empty/truncated .db/.sqlite files so
+    genuine SQLite stores are never silently treated as flat files, while
+    non-SQLite binary or JSON files that happen to end in `.db` (e.g., Mosquitto
+    binary persistence `mosquitto.db`) are not misclassified as SQLite.
+    """
+    fname = path.name
+    if fname.endswith(("-wal", "-shm", "-journal")):
+        return True
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(len(SQLITE_MAGIC))
+    except OSError:
+        return True
+    if not header:
+        return True
+    if len(header) < len(SQLITE_MAGIC):
+        return SQLITE_MAGIC.startswith(header)
+    return header == SQLITE_MAGIC
+
+
 def _find_unexpected_sqlite_files(root: Path, exclude_patterns: tuple[str, ...]) -> list[str]:
     """Scan a PVC tree for any SQLite/WAL/SHM files not matched by exclude_patterns."""
     found: list[str] = []
@@ -395,7 +428,7 @@ def _find_unexpected_sqlite_files(root: Path, exclude_patterns: tuple[str, ...])
             rel_path = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
             if any(fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(fname, pat) for pat in exclude_patterns):
                 continue
-            if any(fnmatch.fnmatch(fname, pat) for pat in SQLITE_RAW_PATTERNS):
+            if any(fnmatch.fnmatch(fname, pat) for pat in SQLITE_RAW_PATTERNS) and _is_sqlite_file(full):
                 found.append(rel_path)
     return sorted(found)
 
@@ -609,16 +642,17 @@ def stage_backups(
                     db_info = verify_sqlite_offline(offline_copy, require_vec0=policy.require_vec0)
                     rel_under_pvc = candidate.relative_to(pvc_dir).as_posix()
                     staged = _stage_artifact(candidate, snapshots_dir / name, rel_name=rel_under_pvc)
-                    # Stage companion config snapshot files from the same snapshot directory if present
-                    companion_files: list[dict[str, object]] = []
-                    for extra in sorted(candidate.parent.rglob("*")):
-                        if extra != candidate and _is_safe_regular_file(pvc_dir, extra):
-                            extra_rel = extra.relative_to(pvc_dir).as_posix()
-                            companion_files.append(
-                                _stage_artifact(extra, snapshots_dir / name, rel_name=extra_rel)
-                            )
-                    if companion_files:
-                        staged["companions"] = companion_files
+                    if policy.strategy == "app_export_dir_sqlite":
+                        # Stage companion config snapshot files from the same per-run snapshot directory
+                        companion_files: list[dict[str, object]] = []
+                        for extra in sorted(candidate.parent.rglob("*")):
+                            if extra != candidate and _is_safe_regular_file(pvc_dir, extra):
+                                extra_rel = extra.relative_to(pvc_dir).as_posix()
+                                companion_files.append(
+                                    _stage_artifact(extra, snapshots_dir / name, rel_name=extra_rel)
+                                )
+                        if companion_files:
+                            staged["companions"] = companion_files
                 else:
                     raise ValueError(f"Unsupported strategy: {policy.strategy}")
 

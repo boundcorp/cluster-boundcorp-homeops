@@ -6,6 +6,8 @@ resources:
   - config-pvc.yaml
   - media-pvc.yaml
   - helm-release.yaml
+  - frigate-backup.yaml
+  - prometheusrule.yaml
 configMapGenerator:
   - name: frigate-config
     files:
