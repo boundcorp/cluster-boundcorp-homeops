@@ -81,7 +81,7 @@ spec:
               AUDIO_BITRATE: 128k
               ENABLE_INQUIRE_MODE: "false"
               ENABLE_PUBLIC_SHARING: "false"
-              ENABLE_INTERNAL_SHARING: "false"
+              ENABLE_INTERNAL_SHARING: "true"
               FILE_STORAGE_BACKEND: local
               UPLOAD_FOLDER: /data/uploads
               SQLALCHEMY_DATABASE_URI:
