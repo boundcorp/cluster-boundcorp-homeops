@@ -120,11 +120,12 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
             "backups/Custom_backup_*.tar",
             "backups/*.tmp",
             "home-assistant.log*",
+            ".storage/core.restore_state",
         ),
         expected_live_dbs=("home-assistant_v2.db",),
         note=(
             "Uses HA daily Custom_backup_*.tar created by recorder async_pre_backup lock_database(); "
-            "stages latest verified tar and excludes live/corrupt DB files and active logs from raw sync."
+            "stages latest verified tar and excludes live/corrupt DB files, active logs, and restore state from raw sync."
         ),
     ),
     "jellyfin-config": PvcPolicy(
@@ -235,8 +236,8 @@ PVC_POLICIES: dict[str, PvcPolicy] = {
     "zwave-js-ui-config": PvcPolicy(
         name="zwave-js-ui-config",
         strategy="sync",
-        exclude_patterns=("*.lock/*",),
-        note="JSONL and settings stores; transient *.lock directories excluded.",
+        exclude_patterns=("*.lock/*", "logs/*.log"),
+        note="JSONL and settings stores; transient *.lock directories and active logs excluded.",
     ),
 }
 

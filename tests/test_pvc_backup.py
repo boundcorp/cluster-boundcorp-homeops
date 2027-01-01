@@ -1071,6 +1071,52 @@ class SDKStubberValidationTests(unittest.TestCase):
             )
 
 
+class LiveFileExclusionTests(unittest.TestCase):
+    def test_scoped_exclusions_reach_uploader(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+            (pvcs / "home-assistant-config").mkdir(parents=True)
+            (pvcs / "zwave-js-ui-config").mkdir()
+            stage = root / "stage"
+            pvc_backup.stage_backups(pvcs, stage, run_id="test")
+            cases = {
+                "home-assistant-config": {
+                    ".storage/core.restore_state": True,
+                    ".storage/core.restore_state.backup": False,
+                    "configuration.yaml": False,
+                    "logs/server.log": False,
+                },
+                "zwave-js-ui-config": {
+                    "logs/server.log": True,
+                    "logs/server.jsonl": False,
+                    "other/server.log": False,
+                    "store/nodes.jsonl": False,
+                    "logs/state.db": False,
+                },
+            }
+            for pvc, paths in cases.items():
+                excludes = (stage / "excludes" / f"{pvc}.txt").read_text().splitlines()
+                for path, expected in paths.items():
+                    with self.subTest(pvc=pvc, path=path):
+                        self.assertEqual(s3_upload._is_excluded(path, Path(path).name, excludes), expected)
+
+    def test_unexpected_sqlite_and_invalid_ha_snapshot_still_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pvcs = root / "pvcs"
+            zwave = pvcs / "zwave-js-ui-config/logs"
+            zwave.mkdir(parents=True)
+            _create_sqlite_db(zwave / "state.db", table="state", rows=[(1, "value")])
+            backup = pvcs / "home-assistant-config/backups/Custom_backup_bad.tar"
+            backup.parent.mkdir(parents=True)
+            backup.write_bytes(b"not a valid snapshot")
+            result = pvc_backup.stage_backups(pvcs, root / "stage", run_id="test")
+            self.assertEqual(result["pvcs"]["zwave-js-ui-config"]["failure_reason"], "unexpected_sqlite")
+            self.assertEqual(result["pvcs"]["home-assistant-config"]["failure_reason"], "verification_failed")
+            self.assertEqual(result["status"], "staged_failed")
+
+
 class ConcurrentWalAndStagingTests(unittest.TestCase):
     def test_concurrent_wal_writer_online_backup_and_missing_exporter_fails_explicitly(self):
         with tempfile.TemporaryDirectory() as td:
